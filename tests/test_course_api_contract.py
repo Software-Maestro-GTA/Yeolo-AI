@@ -5,6 +5,7 @@ planning, history and public response serialization remain real.
 """
 
 import json
+import logging
 import math
 from collections import Counter
 from copy import deepcopy
@@ -121,9 +122,10 @@ def assert_complete_contract(payload):
     (None, None, 'raw_guidance'),
 ])
 async def test_production_endpoint_graph_and_serializer_emit_exact_public_contract(
-    api_request, graph_dependencies, mocker, route_failure, place_failure, copy_available,
+    api_request, graph_dependencies, mocker, route_failure, place_failure, copy_available, caplog,
 ):
     """Exercise final serialization with real verified IDs, types and routes."""
+    caplog.set_level('INFO')
     api_request['language'] = 'ja'
     _, _, llm, draft, venues = graph_dependencies
     original_guidance = '菸廠路에서 市民大道五段14巷 방면 서쪽으로 걷기 목적지는 길의 오른쪽에 있습니다.'
@@ -225,6 +227,9 @@ async def test_production_endpoint_graph_and_serializer_emit_exact_public_contra
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.headers["cache-control"] == "no-cache"
     assert response.headers["x-accel-buffering"] == "no"
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
+    assert record.outcome == 'success' and record.status_code == 200
+    assert record.request_id == response.headers['x-request-id']
     frames = parse_sse(response)
     assert len(frames) > 1 and frames[-1][0] == "complete"
     assert [event for event, _ in frames].count("complete") == 1
@@ -323,7 +328,7 @@ async def test_pre_stream_server_configuration_error_matches_json_error_envelope
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["destination", "model"])
-async def test_post_stream_failure_closes_without_a_success_event(api_request, mocker, failure):
+async def test_post_stream_failure_closes_without_a_success_event(api_request, mocker, failure, caplog):
     """Document current streaming errors; HTTP status cannot change after start."""
     resolution = mocker.patch.object(VerifiedMapsProvider, "resolve_destination", new_callable=AsyncMock)
     if failure == "destination":
@@ -341,3 +346,7 @@ async def test_post_stream_failure_closes_without_a_success_event(api_request, m
     assert frames[-1][1] == {"step": "GENERATING_ROUTE", "message": "여행 코스를 완성하지 못했습니다. 잠시 후 다시 시도해 주세요."}
     assert all(set(data) == {"step", "message"} and data["step"] == "GENERATING_ROUTE" for _, data in frames)
     assert "private diagnostic" not in response.text and "No verifiable destination" not in response.text
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
+    assert record.outcome == 'failure' and record.status_code == 200
+    assert record.failure_reason
+    assert record.exc_info and 'Traceback' in logging.Formatter().formatException(record.exc_info)

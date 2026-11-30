@@ -7,6 +7,7 @@ from fastapi import APIRouter, Header, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.core.config import settings
+from app.core.request_logging import record_request_failure, record_stream_complete
 from app.schemas.behavior import BehaviorAnalysisRequest, language_from_header
 from app.services.behavior_service import (
     ANALYSIS_ERROR_MESSAGE,
@@ -65,11 +66,13 @@ async def analyze_behavior_api(
         validate_taste_evidence(statistics)
         validate_behavior_configuration()
     except InsufficientTasteEvidenceError as error:
+        record_request_failure(error, status_code=400)
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={"status": 400, "message": str(error), "data": None},
         )
     except HTTPException as error:
+        record_request_failure(error, reason=str(error.detail), status_code=error.status_code)
         return JSONResponse(
             status_code=error.status_code,
             content={"status": error.status_code, "message": error.detail, "data": None},
@@ -83,12 +86,16 @@ async def analyze_behavior_api(
     async def sse_generator():
         try:
             async for event in analyze_behavior_stream(request):
+                if event['event'] == 'complete':
+                    record_stream_complete()
                 # SSE 포맷 규격에 맞추어 \n\n으로 이벤트를 구분하여 반환
                 yield f"event: {event['event']}\ndata: {json.dumps(event['data'], ensure_ascii=False)}\n\n"
         except InsufficientTasteEvidenceError as error:
+            record_request_failure(error, status_code=400)
             error_data = {"status": 400, "message": str(error)}
             yield f"event: error\ndata: {json.dumps(error_data, ensure_ascii=False)}\n\n"
         except HTTPException as e:
+            record_request_failure(e, reason=str(e.detail), status_code=e.status_code)
             logger.warning(
                 f"HTTPException in behavior stream for userId={request.userId} -> Code {e.status_code}: {e.detail}"
             )
@@ -97,7 +104,8 @@ async def analyze_behavior_api(
                 message = ANALYSIS_TIMEOUT_MESSAGE if e.detail == ANALYSIS_TIMEOUT_MESSAGE else ANALYSIS_ERROR_MESSAGE
             error_data = {"status": e.status_code, "message": message}
             yield f"event: error\ndata: {json.dumps(error_data, ensure_ascii=False)}\n\n"
-        except Exception:
+        except Exception as error:
+            record_request_failure(error)
             logger.exception(f"Error in behavior stream for userId={request.userId}")
             error_data = {
                 "status": 500,

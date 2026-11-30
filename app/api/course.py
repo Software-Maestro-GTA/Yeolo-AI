@@ -4,6 +4,7 @@ from fastapi import APIRouter, Header, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.core.config import settings
+from app.core.request_logging import record_request_failure
 from app.schemas.course import CourseRequestSchema
 from app.services.course_service import generate_course_service
 
@@ -42,13 +43,14 @@ async def generate_course_api(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
         )
     except HTTPException as e:
+        record_request_failure(e, reason=str(e.detail), status_code=e.status_code)
         logger.warning(f"Course generation HTTP exception for userId: {request.userId} -> Code {e.status_code}: {e.detail}")
         return JSONResponse(
             status_code=e.status_code,
             content={"status": e.status_code, "message": e.detail, "data": None},
         )
-    except Exception:  # noqa: BLE001 - preserve a sanitized HTTP boundary
-        logger.error("Unexpected error before course stream start")
+    except Exception as error:  # noqa: BLE001 - preserve a sanitized HTTP boundary
+        record_request_failure(error)
         return JSONResponse(
             status_code=500,
             content={"status": 500, "message": "AI 코스 생성 중 오류가 발생했습니다.", "data": None},

@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 from app.agent.course_graph import stream_course_generation
 from app.core.config import settings
+from app.core.request_logging import record_request_failure, record_stream_complete
 from app.schemas.course import CourseRequestSchema
 from app.services.course_history import CourseHistory
 from app.services.course_localization import progress_message
@@ -64,6 +65,7 @@ async def generate_course_service(request: CourseRequestSchema) -> AsyncGenerato
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - sanitize the provider boundary
+                record_request_failure(error)
                 logger.error('Course generation failed after stream start: %s', type(error).__name__)
                 await queue.put(failure_event)
             finally:
@@ -92,10 +94,13 @@ async def generate_course_service(request: CourseRequestSchema) -> AsyncGenerato
                         # Internal generation cancellation must close the SSE
                         # response, while client cancellation still propagates.
                         logger.error('Course generation cancelled before stream completion')
+                        record_request_failure(reason='Course generation cancelled before stream completion', error_type='CancelledError')
                         item = failure_event
                 if item is finished:
                     break
                 event, payload = item
+                if event == 'complete':
+                    record_stream_complete()
                 yield f'event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n'
                 if terminal:
                     break
