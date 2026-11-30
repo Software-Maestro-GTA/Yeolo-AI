@@ -30,6 +30,45 @@ API-AI-2의 코스 생성 완료 응답에서 Google 장소 ID는 `itinerary.day
 
 항공은 MyRealTrip에서 출국·귀국을 각각 이코노미 편도로 조회하고, 같은 공항을 이용하는 두 방향의 최저가 합계를 선택합니다. 생성된 공항 코드는 공급자 자동완성으로 확인한 뒤 조회하며, 확보한 편도 금액은 공항별 비용에 그대로 표시합니다. 조회하지 못한 비용에는 기존 계획용 추정액이 적용될 수 있고, 이 경우 진행 메시지로 안내합니다.
 
+## CloudWatch 요청 로그
+
+애플리케이션은 표준 출력으로 한 줄짜리 JSON 로그를 기록합니다. EKS에서는
+[CloudWatch Observability/Fluent Bit 수집 설정](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/Container-Insights-EKS-logs.html)이
+AI 컨테이너의 stdout을 CloudWatch Logs로 전달해야 합니다. 이 저장소에는 클러스터 로그 수집기 설정이 포함되어 있지 않습니다.
+기본 Container Insights 구성의 애플리케이션 로그 그룹은 `/aws/containerinsights/<cluster-name>/application`입니다.
+
+`LOG_LEVEL=INFO`에서 요청 종료 시 `event=request_completed` 로그가 한 번 기록됩니다.
+`request_id`는 응답의 `X-Request-ID` 헤더와 같으며, 처리 중 발생한 애플리케이션 로그에도 연결됩니다.
+정상 헬스체크(`/`, `/health`, `/healthz`)의 요청 요약은 생략합니다.
+
+| 필드 | 내용 |
+| --- | --- |
+| `method`, `path` | HTTP 메서드와 요청 경로(쿼리 문자열 제외) |
+| `status_code` | 실제 HTTP 응답 상태 코드 |
+| `duration_ms` | 스트림 전송을 포함한 전체 처리 시간 |
+| `outcome` | `success` 또는 `failure` |
+| `failure_reason`, `error_type` | 실패 사유와 유형(성공 시 null) |
+| `exception` | 예외 발생 시 원인 체인과 스택 트레이스 |
+
+일반 응답은 HTTP 400 이상을 실패로 기록합니다. SSE는 `complete` 이벤트와 응답 전송이 완료되어야 성공이며,
+HTTP 200이어도 생성 실패·취소·`complete` 없는 종료는 `outcome=failure`로 기록합니다.
+클라이언트 오류는 WARNING, 서버·스트림 오류는 ERROR, 성공은 INFO로 기록합니다.
+내부 예외 정보는 서버 로그에 남기며 기존 HTTP/SSE 응답 형식은 유지합니다.
+요청 요약에는 요청 본문과 인증 헤더를 기록하지 않습니다.
+
+CloudWatch Logs Insights에서 AI 애플리케이션 로그를 선택하고 다음 쿼리로 실패를 확인합니다.
+
+```text
+fields @timestamp, request_id, method, path, status_code, duration_ms, failure_reason, error_type
+| filter event = "request_completed" and outcome = "failure"
+| sort @timestamp desc
+| limit 100
+```
+
+Fluent Bit이 JSON 문자열을 `log` 필드에 보관하는 구성에서는 먼저 `fields jsonParse(log) as appLog`를 추가하고
+위 필드를 `appLog.event`, `appLog.outcome` 등으로 조회합니다. 특정 요청의 관련 로그는 `request_id`로 검색합니다.
+SSE 실패는 HTTP 상태만으로 구분할 수 없으므로 실패 집계·알림에서도 `outcome`을 사용합니다.
+
 ## 테스트
 
 ```bash

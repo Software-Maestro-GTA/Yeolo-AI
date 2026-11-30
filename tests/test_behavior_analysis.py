@@ -82,7 +82,8 @@ def valid_request_payload():
     return payload
 
 @pytest.mark.asyncio
-async def test_behavior_analysis_success(mocker, mock_env, valid_request_payload):
+async def test_behavior_analysis_success(mocker, mock_env, valid_request_payload, caplog):
+    caplog.set_level('INFO')
     from tests.test_behavior_evidence import full_profile
     from tests.test_taste_summary import mock_summary_model
 
@@ -136,6 +137,9 @@ async def test_behavior_analysis_success(mocker, mock_env, valid_request_payload
         summary_call.assert_awaited_once()
         chain.assert_awaited_once()
         assert profile["seasonalEnvironmentPreference"] == ["summer_resort"]
+        record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
+        assert record.outcome == 'success'
+        assert record.request_id == response.headers['x-request-id']
 
 @pytest.mark.asyncio
 async def test_behavior_analysis_invalid_format(mock_env):
@@ -300,7 +304,7 @@ async def test_analysis_deadline_cancels_inference_and_emits_only_error(mocker, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('error', [RuntimeError('private-provider-detail'),
                                   HTTPException(status_code=500, detail='private-provider-detail')])
-async def test_stream_boundary_hides_unexpected_error_details(mocker, mock_env, valid_request_payload, error):
+async def test_stream_boundary_hides_unexpected_error_details(mocker, mock_env, valid_request_payload, error, caplog):
     from tests.test_behavior_evidence import sse_events
 
     async def broken_stream(_):
@@ -313,6 +317,10 @@ async def test_stream_boundary_hides_unexpected_error_details(mocker, mock_env, 
                                      headers={'X-Internal-Api-Key': TEST_API_KEY})
     assert [kind for kind, _ in sse_events(response)] == ['progress', 'error']
     assert 'private-provider-detail' not in response.text
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
+    assert record.outcome == 'failure' and record.status_code == 200
+    assert record.failure_reason == 'private-provider-detail'
+    assert record.exc_info[1] is error
 
 
 @pytest.mark.asyncio
