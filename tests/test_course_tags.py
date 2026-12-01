@@ -29,16 +29,6 @@ def test_tag_frequency_limit_and_ties_follow_verified_public_categories():
     assert verified_course_tags([day]) == ['문화', '카페', '자연', '음식', '활동']
 
 
-def test_tag_mapping_uses_additional_verified_types_for_generic_attractions():
-    from app.agent.tools.verified_maps import InternalPlaceSchema
-
-    day = content_day('tourist_attraction')
-    day.stops[0].place = InternalPlaceSchema(
-        **day.stops[0].place.model_dump(exclude={'providerTypes'}), providerTypes=['park'],
-    )
-    assert verified_course_tags([day]) == ['자연']
-
-
 def test_tag_names_are_korean_for_every_verified_group():
     day = content_day('museum', 'ramen_restaurant', 'park')
     assert verified_course_tags([day]) == ['문화', '음식', '자연']

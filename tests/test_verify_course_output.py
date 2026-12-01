@@ -19,14 +19,11 @@ def archived_output():
     for index in range(3):
         stops = []
         for sequence, category in enumerate(['CULTURE', 'FOOD', 'SPOT', 'FOOD'], 1):
-            last = sequence == 4
             stops.append({
                 'sequence': sequence, 'stayMinutes': 60,
                 'memo': '합성 테스트 장소', 'reason': '테스트 입력과 일정에 맞춘 방문', 'cost': 10000,
-                'place': {'googlePlaceId': f'synthetic-{index}-{sequence}', 'placeName': f'테스트 장소 {index}-{sequence}',
-                          'category': category, 'latitude': 37.55, 'longitude': 126.98},
-                'transportToNext': {'type': 'none' if last else 'walking',
-                                    'minutes': 0 if last else 10, 'distance': 0 if last else 800, 'memo': None},
+                'place': {'placeId': f'synthetic-{index}-{sequence}', 'placeName': f'테스트 장소 {index}-{sequence}',
+                          'category': category},
             })
         days.append({'day': index + 1, 'date': (date(2026, 10, 5) + timedelta(days=index)).isoformat(),
                      'stops': stops})
@@ -59,24 +56,6 @@ def test_synthetic_successful_three_day_output_passes(archived_output):
     assert report['errors'] == []
     assert report['days'] == 3
     assert report['stops'] == sum(len(day['stops']) for day in result['course']['itinerary']['days'])
-
-
-def test_explicit_unknown_transfer_passes_with_feasibility_warning(archived_output):
-    request, result = archived_output
-    result['course']['itinerary']['days'][0]['stops'][0]['transportToNext'] = {
-        'type': 'unknown', 'distance': None, 'minutes': None, 'memo': None,
-    }
-    report = validate(request, result)
-    assert report['passed'] and report['errors'] == []
-    assert any('travel feasibility is unconfirmed' in warning for warning in report['warnings'])
-
-
-@pytest.mark.parametrize('field,value', [('distance', 0), ('distance', 500), ('minutes', 0), ('minutes', 10)])
-def test_unknown_transfer_rejects_fabricated_metrics(archived_output, field, value):
-    request, result = archived_output
-    transfer = {'type': 'unknown', 'distance': None, 'minutes': None, 'memo': None, field: value}
-    result['course']['itinerary']['days'][0]['stops'][0]['transportToNext'] = transfer
-    assert not validate(request, result)['passed']
 
 
 @pytest.mark.parametrize('missing', ['event', 'completed_flag', 'course'])
@@ -115,7 +94,7 @@ def test_trip_dates_and_day_count_must_match_request(archived_output, mismatch):
 def test_duplicate_place_across_days_fails(archived_output):
     request, result = archived_output
     days = result['course']['itinerary']['days']
-    days[1]['stops'][0]['place']['googlePlaceId'] = days[0]['stops'][0]['place']['googlePlaceId']
+    days[1]['stops'][0]['place']['placeId'] = days[0]['stops'][0]['place']['placeId']
     report = validate(request, result)
     assert not report['passed']
     assert report['errors']
@@ -124,19 +103,10 @@ def test_duplicate_place_across_days_fails(archived_output):
 def test_old_place_id_key_is_rejected_in_public_course_output(archived_output):
     request, result = archived_output
     place = result['course']['itinerary']['days'][0]['stops'][0]['place']
-    place['placeId'] = place.pop('googlePlaceId')
+    place['googlePlaceId'] = place.pop('placeId')
     report = validate(request, result)
     assert not report['passed']
     assert 'Unexpected or missing place response fields' in report['errors']
-
-
-@pytest.mark.parametrize(('field', 'invalid'), [('type', 'none'), ('minutes', None), ('minutes', -1), ('minutes', 0), ('distance', None), ('distance', -1), ('distance', 0)])
-def test_intermediate_route_requires_confirmed_positive_metrics(archived_output, field, invalid):
-    request, result = archived_output
-    result['course']['itinerary']['days'][0]['stops'][0]['transportToNext'][field] = invalid
-    report = validate(request, result)
-    assert not report['passed']
-    assert report['errors']
 
 
 @pytest.mark.parametrize('field', ['reason', 'memo'])
@@ -293,35 +263,7 @@ async def test_live_wrapper_collects_real_graph_and_checks_exact_remote_root(arc
         assert report['langsmith']['status'] != 'success'
 
 
-def test_explicit_estimate_fails_without_verified_route(archived_output):
-
-    request, result = archived_output
-    first, following = result['course']['itinerary']['days'][0]['stops'][:2]
-    following['place']['latitude'] = 37.551
-    first['transportToNext'] = {'type': 'walking', 'distance': None, 'minutes': 10, 'memo': '[추정 도보] 직선거리로 예상한 이동 시간'}
-    report = validate(request, result)
-    assert not report['passed']
-    assert report['errors']
-
-
-@pytest.mark.parametrize('invalid', ['arbitrary_time', 'too_far', 'transit'])
-def test_estimate_marker_does_not_accept_arbitrary_unverified_metrics(archived_output, invalid):
-
-    request, result = archived_output
-    first, following = result['course']['itinerary']['days'][0]['stops'][:2]
-    following['place']['latitude'] = 37.551
-    route = {'type': 'walking', 'distance': None, 'minutes': 10, 'memo': '[추정 도보] 직선거리로 예상한 이동 시간'}
-    if invalid == 'arbitrary_time':
-        route['minutes'] = 1
-    elif invalid == 'too_far':
-        following['place']['latitude'] = 37.60
-    else:
-        route['type'] = 'transit'
-    first['transportToNext'] = route
-    assert not validate(request, result)['passed']
-
-
-@pytest.mark.parametrize('scope', ['course', 'day', 'stop', 'place', 'transport'])
+@pytest.mark.parametrize('scope', ['course', 'day', 'stop', 'place', 'latitude', 'longitude', 'transport'])
 def test_removed_fields_are_not_accepted_in_public_output(archived_output, scope):
     request, result = archived_output
     course = result['course']
@@ -329,7 +271,8 @@ def test_removed_fields_are_not_accepted_in_public_output(archived_output, scope
     stop = day['stops'][0]
     targets = {'course': (course, 'coverImageUrl'), 'day': (day, 'memo'),
                'stop': (stop, 'arrivalTime'), 'place': (stop['place'], 'address'),
-               'transport': (stop['transportToNext'], 'cost')}
+               'latitude': (stop['place'], 'latitude'), 'longitude': (stop['place'], 'longitude'),
+               'transport': (stop, 'transportToNext')}
     target, field = targets[scope]
     target[field] = 'removed field'
     report = validate(request, result)
@@ -355,26 +298,23 @@ def test_missing_grounded_visit_copy_passes_with_warning(archived_output, empty)
     assert sum('grounded visit copy unavailable' in warning for warning in report['warnings']) == 12
 
 
-def test_confirmed_route_accepts_null_memo_and_long_measured_duration(archived_output):
-    request, result = archived_output
-    route = result['course']['itinerary']['days'][0]['stops'][0]['transportToNext']
-    route.update(type='transit', minutes=120, distance=50000, memo=None)
-    report = validate(request, result)
-    assert report['passed'] and report['errors'] == []
-
-
 def test_copy_wording_is_not_rejected_by_a_literal_phrase_rule(archived_output):
     request, result = archived_output
     result['course']['itinerary']['days'][0]['stops'][0]['reason'] = '관심이 많은 문화 활동과 연결한 방문'
     assert validate(request, result)['passed']
 
 
-@pytest.mark.parametrize('kind', ['none', 'unknown'])
-def test_route_without_metrics_cannot_have_navigation(archived_output, kind):
+
+@pytest.mark.parametrize('category', ['AIRPORT', 'LODGING'])
+def test_repeated_anchor_ids_are_usable(archived_output, category):
     request, result = archived_output
-    stops = result['course']['itinerary']['days'][0]['stops']
-    stop = stops[-1] if kind == 'none' else stops[0]
-    stop['transportToNext'] = {'type': kind, 'minutes': None, 'distance': None, 'memo': '길찾기를 확인하세요.'}
-    report = validate(request, result)
-    assert not report['passed']
-    assert any('guidance without a measured route' in error for error in report['errors'])
+    for day in result['course']['itinerary']['days'][:2]:
+        day['stops'][0]['place'].update(placeId='same-anchor', category=category)
+    assert validate(request, result)['passed']
+
+
+@pytest.mark.parametrize('place_id', ['', 'places/qualified-id', 'with whitespace'])
+def test_wire_id_must_be_a_standalone_place_id(archived_output, place_id):
+    request, result = archived_output
+    result['course']['itinerary']['days'][0]['stops'][0]['place']['placeId'] = place_id
+    assert not validate(request, result)['passed']

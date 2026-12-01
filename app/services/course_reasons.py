@@ -46,11 +46,11 @@ RULES = (
 
 
 def preference_evidence(profile: TasteProfileSchema, category: str) -> list[tuple[int, PreferenceRule]]:
-    """Select explicit high preferences compatible with an actual provider type.
+    """Select explicit high preferences compatible with the itinerary category.
 
     Args:
         profile: Supplied user preference scores.
-        category: Verified provider category, never a model proposal.
+        category: Itinerary place category carried by the matched proposal.
     Returns:
         Matching scores and rules with scores at least four; no display prose.
     """

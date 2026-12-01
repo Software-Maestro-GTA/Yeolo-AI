@@ -43,8 +43,8 @@ class DisplayDiagnostics:
     """Collect one stage's safe diagnostics without changing its error policy.
 
     Args:
-        stage: Internal graph-stage label, either translation or place_copy.
-        total: Number of translation units or visit pairs requiring processing.
+        stage: Internal graph-stage label.
+        total: Number of visit pairs requiring processing.
     """
 
     stage: str

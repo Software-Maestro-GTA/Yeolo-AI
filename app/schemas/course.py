@@ -41,7 +41,7 @@ class TripConditionSchema(BaseModel):
 class CourseRequestSchema(BaseModel):
     userId: UUID = Field(..., description="사용자 ID (UUID)")
     language: str = Field(
-        ..., description="호환용 BCP 47 언어 코드; 표시 문구는 한국어, 이동 안내는 공급자 원문"
+        ..., description="호환용 BCP 47 언어 코드; 표시 문구는 한국어"
     )
     mbti: str | None = Field(None, description="사용자 MBTI")
     tasteProfile: TasteProfileSchema | None = Field(
@@ -66,20 +66,18 @@ class CourseRequestSchema(BaseModel):
 
 
 class PlaceSchema(BaseModel):
-    """Verified identity and map marker only; rich details stay in Google Maps."""
+    """Map place identifier with proposed display name and itinerary category."""
 
     placeId: str = Field(
-        ..., validation_alias=AliasChoices("googlePlaceId", "placeId"),
-        serialization_alias="googlePlaceId", description="검증된 Google Maps Place ID",
+        ..., validation_alias=AliasChoices("placeId", "googlePlaceId"),
+        description="검색으로 확보한 Google Maps Place ID",
     )
-    placeName: str = Field(..., description="한국어로 표기한 검증 장소명; Google 공식 표시 이름은 조회하지 않음")
+    placeName: str = Field(..., description="일정에 표시할 장소명")
     category: PlaceCategoryCode = Field(
         ...,
         description="앱 장소 분류: FOOD(맛집·미식), CAFE(카페·디저트), SPOT(스팟·명소), CULTURE(문화·전시), NATURE(자연·산책), ACTIVITY(액티비티·체험), NIGHTLIFE(야경·나이트), LODGING(숙소), AIRPORT(공항)",
         json_schema_extra={"enum": list(PLACE_CATEGORY_LABELS)},
     )
-    latitude: float = Field(..., description="위도")
-    longitude: float = Field(..., description="경도")
 
     @field_serializer("placeId")
     def serialize_place_id(self, value: str, info: FieldSerializationInfo) -> str:
@@ -99,27 +97,8 @@ class PlaceSchema(BaseModel):
     def serialize_category(self, value: str, info: FieldSerializationInfo) -> str:
         """Map only explicit public output; keep raw types in internal dumps."""
         if isinstance(info.context, dict) and info.context.get("public_response"):
-            return map_actual_place_category(value, getattr(self, "providerTypes", ()))
+            return map_actual_place_category(value)
         return value
-
-
-class TransportToNextSchema(BaseModel):
-    type: Literal["walking", "transit", "driving", "taxi", "unknown", "none"] = Field(
-        ..., description="다음 장소까지 이동 수단; unknown은 조회 미확보, none은 다음 이동 없음"
-    )
-    distance: float | None = Field(None, description="실제 이동 거리 (미터)")
-    minutes: int | None = Field(None, description="실제 이동 소요 시간 (분)")
-    memo: str | None = Field(None, description="공급자 경로 응답의 원문 이동 안내; 확보한 정보가 없으면 null")
-
-    @model_validator(mode="after")
-    def check_unknown_metrics(self) -> Self:
-        """Unknown transfers cannot masquerade as measured or free travel."""
-        if self.type == "unknown" and (
-            self.distance is not None or self.minutes is not None
-            or getattr(self, "cost", None) is not None
-        ):
-            raise ValueError("unknown transport requires null distance, minutes and fare")
-        return self
 
 
 class StopSchema(BaseModel):
@@ -127,11 +106,8 @@ class StopSchema(BaseModel):
     stayMinutes: int = Field(..., ge=1, description="체류 시간 (분)")
     memo: str = Field(..., description="검증을 통과한 LLM 방문 팁; 생성·검증 미확보 시 빈 문자열")
     reason: str = Field(..., description="취향과 검증된 장소에 근거한 LLM 추천 이유; 생성·검증 미확보 시 빈 문자열")
-    cost: int = Field(default=0, ge=0, description="예상 활동·식사·입장 비용 또는 해당 일차 숙박 비용 (KRW); 첫날·마지막 날 공항은 왕복 항공료를 나눈 편도 예상 배분액이며 실제 편도 견적은 아님. 항공·숙박 비용은 totalCost에 중복 합산하지 않음")
+    cost: int = Field(default=0, ge=0, description="예상 활동·식사·입장 비용, 해당 일차 숙박 또는 해당 방향 항공 비용 (KRW); 항공·숙박 추정액 미확보 시 0으로 표시하고 진행 메시지에서 안내함")
     place: PlaceSchema = Field(..., description="지도 연결용 장소 정보")
-    transportToNext: TransportToNextSchema = Field(
-        ..., description="다음 장소까지 실제 이동 정보"
-    )
 
 
 class DayItinerarySchema(BaseModel):
@@ -153,7 +129,7 @@ class CourseSchema(BaseModel):
     totalCost: int = Field(
         default=0,
         ge=0,
-        description="일정 비용과 왕복 교통·숙박 실조회 또는 기준 추정액의 합계 (KRW); 공항·숙소 stop 비용은 중복 합산하지 않음",
+        description="일정 비용과 확보한 왕복 교통·숙박 AI 추정액의 합계 (KRW); 공항·숙소 stop 비용은 중복 합산하지 않음",
     )
     tags: list[str] = Field(
         default_factory=list, description="한국어로 작성된 여행 태그"

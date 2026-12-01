@@ -3,9 +3,11 @@
 Preserve completed days, retry temporary provider failures and close SDK clients."""
 
 import asyncio
+import json
 import logging
 import uuid
 from datetime import date, timedelta
+from typing import Any
 
 import httpx
 from langchain_core.exceptions import OutputParserException
@@ -13,7 +15,14 @@ from langchain_openai import ChatOpenAI
 from openai import APIConnectionError, APIStatusError
 from pydantic import ValidationError
 
-from app.agent.course_state import CourseDraft, DraftDay, PartialDraftError
+from app.agent.course_area_plan import DayAreaPlan
+from app.agent.course_state import (
+    CourseDraft,
+    DayTravelEstimate,
+    DraftDay,
+    PartialDraftError,
+    TransportEstimate,
+)
 from app.agent.prompts import COURSE_CANDIDATE_PROMPT
 from app.core.config import settings
 from app.core.llm import get_abto
@@ -29,6 +38,31 @@ DAILY_DRAFT_TIMEOUT_SECONDS = 60.0
 
 MIN_DAILY_DRAFT_BUDGET_SECONDS = 10.0
 
+_LOCAL_SCHEMA_KEYWORDS = frozenset({
+    'default', 'description', 'title', 'pattern', 'format',
+    'minLength', 'maxLength', 'minItems', 'maxItems', 'uniqueItems',
+    'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf',
+})
+
+
+def _candidate_response_schema() -> dict[str, Any]:
+    """Keep the provider schema structural and leave bounds to CourseDraft validation."""
+    schema = CourseDraft.model_json_schema()
+
+    def simplify(node: dict[str, Any]) -> None:
+        for keyword in _LOCAL_SCHEMA_KEYWORDS:
+            node.pop(keyword, None)
+        for members in ('properties', '$defs'):
+            for nested in node.get(members, {}).values():
+                simplify(nested)
+        if 'items' in node:
+            simplify(node['items'])
+        for nested in node.get('anyOf', ()):  # Nullable estimates and legs.
+            simplify(nested)
+
+    simplify(schema)
+    return {'name': CourseDraft.__name__, 'schema': schema, 'strict': False}
+
 
 async def _draft_day_candidates(
     request: CourseRequestSchema,
@@ -38,9 +72,14 @@ async def _draft_day_candidates(
     day_index: int,
     seed: str,
     deadline: float | None = None,
-    day_hints: list[str] | None = None,
-    generate_airports: bool = False,
+    area_plan: tuple[DayAreaPlan, ...] | None = None,
+    generate_arrival_airports: bool = False,
+    generate_departure_airports: bool = False,
     generate_lodgings: bool = False,
+    estimate_arrival_transport: bool = False,
+    estimate_departure_transport: bool = False,
+    estimate_lodging: bool = False,
+    retained_estimates: DayTravelEstimate | None = None,
 ) -> CourseDraft:
     """Generate exactly one assigned day, keeping whole-trip planning context.
 
@@ -65,13 +104,39 @@ async def _draft_day_candidates(
         days=day_index
     )
     anchor_assignment = (
-        "이번 호출은 전체 여행의 anchor_candidates도 함께 제안합니다. "
-        f"airports는 {'도착 도시를 실제로 서비스하는 공항 1~2개' if generate_airports else '빈 배열'}이며 "
-        f"lodgings는 {'전체 여행 예산과 일자별 권역을 고려한 개별 숙소 1~2개' if generate_lodgings else '빈 배열'}입니다."
-        if generate_airports or generate_lodgings
-        else "이번 호출은 anchor_candidates의 airports와 lodgings를 모두 빈 배열로 반환하세요."
+        "이번 일차의 days[0].anchor_candidates 지시: "
+        f"arrival_airports는 {'항공 이동일 때 첫날 여행지 도착 공항 1~2개, 그 외에는 빈 배열' if generate_arrival_airports else '빈 배열'}, "
+        f"departure_airports는 {'항공 이동일 때 마지막 날 여행지 출발 공항 1~2개, 그 외에는 빈 배열' if generate_departure_airports else '빈 배열'}, "
+        f"lodgings는 {'이번 일차 저녁 이후에 숙박할 개별 숙소 1~2개' if generate_lodgings else '빈 배열'}입니다."
     )
-    context = f"이번 호출은 {day_index + 1}일차 {assigned.isoformat()}만 생성합니다. 전체 여행 조건은 맥락이며 days는 정확히 1개만 반환하세요. 다른 날짜에 배정한 권역/장소와 겹치지 마세요.\n전체 일자별 계획 힌트: {day_hints or []}\n{anchor_assignment}\n{feedback}"
+    estimate_fields = [
+        field
+        for field, requested in (
+            ("arrival_transport", estimate_arrival_transport),
+            ("departure_transport", estimate_departure_transport),
+            ("lodging_cost", estimate_lodging),
+        )
+        if requested
+    ]
+    known_costs = retained_estimates.model_dump_json(exclude_none=True) if retained_estimates else "{}"
+    adults = settings.MYREALTRIP_ADULTS
+    adult_count = adults if type(adults) is int and adults > 0 else 1
+    estimate_assignment = (
+        f"days[0].travel_estimate에서 작성할 항목: {', '.join(estimate_fields) or '없음'}. "
+        f"그 밖의 항목은 null로 두세요. 기존 이동 방식과 추정액은 유지하세요: {known_costs}. "
+        f"왕복 이동을 가정할 출발지는 서울이며, 편도 이동비는 성인 {adult_count}명 합계, 숙박비는 객실 1개 1박 기준입니다."
+    )
+    plan_text = json.dumps([
+        {'day': index + 1, 'base_city': area.base_city, 'neighborhood': area.neighborhood}
+        for index, area in enumerate(area_plan or ())
+    ], ensure_ascii=False, separators=(',', ':'))
+    assigned_area = area_plan[day_index].label if area_plan is not None else request.tripCondition.destinationCity
+    context = (
+        f"이번 호출은 {day_index + 1}일차 {assigned.isoformat()}만 생성합니다. days는 정확히 1개만 반환하세요.\n"
+        f"전체 날짜 공통 거점 계획: {plan_text}\n"
+        f"이번 일차 거점 도시 / 방문 동네: {assigned_area}\n"
+        f"{anchor_assignment}\n{estimate_assignment}\n{feedback}"
+    )
     # The provider deadline stays valid even when the local request expires sooner.
     abto = get_abto()
     sync_options = abto.openai_options()
@@ -90,11 +155,11 @@ async def _draft_day_candidates(
             http_async_client=async_options['http_client'],
         )
         chain = COURSE_CANDIDATE_PROMPT | model.with_structured_output(
-            CourseDraft, method='json_schema', strict=False,
+            _candidate_response_schema(), method='json_schema',
         )
         async with asyncio.timeout(remaining):
             with abto.with_context(feature_id='course.candidates.generate', device_id=str(request.userId)):
-                result = await chain.ainvoke(
+                raw = await chain.ainvoke(
                     {
                         "language": "ko",
                         "mbti": request.mbti or "미제공",
@@ -107,6 +172,7 @@ async def _draft_day_candidates(
                         "seed": seed,
                     }
                 )
+        result = CourseDraft.model_validate(raw)
         if len(result.days) != 1:
             raise OutputParserException("Return only the assigned day in days")
         return result
@@ -124,6 +190,21 @@ async def _draft_day_candidates(
                 logger.warning("Course model client cleanup unavailable")
 
 
+def _needs_transport_estimate(estimate: TransportEstimate | None) -> bool:
+    return estimate is None or (estimate.mode != "none" and estimate.cost_krw is None)
+
+
+def _retain_transport(
+    retained: TransportEstimate | None, proposed: TransportEstimate | None,
+) -> TransportEstimate | None:
+    """Keep a known mode and amount, filling only compatible missing prices."""
+    if retained is None:
+        return proposed
+    if _needs_transport_estimate(retained) and proposed is not None and proposed.mode == retained.mode:
+        return proposed
+    return retained
+
+
 async def draft_candidates(
     request: CourseRequestSchema,
     recent_ids: list[str],
@@ -132,8 +213,12 @@ async def draft_candidates(
     pending_days: list[int] | None = None,
     existing_days: dict[int, DraftDay] | None = None,
     deadline: float | None = None,
-    existing_anchors: AnchorCandidates | None = None,
-    airports_required: bool = False,
+    existing_anchors: dict[int, AnchorCandidates] | None = None,
+    existing_travel_estimates: dict[int, DayTravelEstimate] | None = None,
+    airports_required: bool | None = None,
+    day_feedback: dict[int, str] | None = None,
+    planning_seed: str | None = None,
+    area_plan: tuple[DayAreaPlan, ...] | None = None,
 ) -> CourseDraft:
     """Generate days concurrently; retry only failed calls and retain every success.
 
@@ -147,8 +232,13 @@ async def draft_candidates(
         pending_days: Zero-based dates still requiring candidate proposals.
         existing_days: Successful proposals retained from previous calls.
         deadline: Shared absolute event-loop deadline, when supplied.
-        existing_anchors: Trip-wide proposals retained through daily repairs.
-        airports_required: Whether the verified travel mode includes flights.
+        existing_anchors: Zero-based dates with proposals from previous rounds.
+        existing_travel_estimates: Date-specific estimates kept during repairs.
+        airports_required: Optional airport eligibility override; by default
+            each airport role follows its estimated transport mode.
+        day_feedback: Slot-specific supplementation instructions per missing date.
+        planning_seed: Request-local seed for candidate variety.
+        area_plan: Shared ordered base-city and neighborhood plan for every date.
 
     Returns:
         Complete candidate draft ordered by the requested dates.
@@ -163,39 +253,47 @@ async def draft_candidates(
         if pending_days is None
         else pending_days
     )
-    retained = existing_anchors or AnchorCandidates()
-    anchors = AnchorCandidates(
-        airports=retained.airports if airports_required else [],
-        lodgings=retained.lodgings if request.tripCondition.totalDays > 1 else [],
-    )
-    anchor_day = pending[0] if pending else None
-    need_airports = airports_required and not anchors.airports
-    need_lodgings = request.tripCondition.totalDays > 1 and not anchors.lodgings
-    seed = uuid.uuid4().hex[:12]
-    directions = (
-        "도심 중심 권역",
-        "도심 동쪽 권역",
-        "도심 서쪽 권역",
-        "도심 남쪽 권역",
-        "도심 북쪽 권역",
-    )
-    shift = int(seed[:4], 16) % len(directions)
-    directions = directions[shift:] + directions[:shift]
-    hints = [
-        f"{i + 1}일차: {directions[i % len(directions)]}, 다른 날짜와 구분되는 인접한 개별 장소 묶음 {i + 1}"
-        for i in range(request.tripCondition.totalDays)
-    ]
+    retained_anchors = {index: day.anchor_candidates for index, day in days.items()}
+    retained_anchors.update(existing_anchors or {})
+    retained_travel = {index: day.travel_estimate for index, day in days.items()}
+    retained_travel.update(existing_travel_estimates or {})
+    last_index = request.tripCondition.totalDays - 1
+    seed = planning_seed or uuid.uuid4().hex[:12]
+    if area_plan is None:
+        city_only = DayAreaPlan(base_city=request.tripCondition.destinationCity)
+        area_plan = (city_only,) * request.tripCondition.totalDays
+    elif len(area_plan) != request.tripCondition.totalDays:
+        raise ValueError("Area plan must cover every trip date")
     if days:
         feedback += "\n유지할 다른 날짜의 장소(중복 금지): " + "; ".join(
             f"{index + 1}일차: "
             + ", ".join(candidate.name for candidate in day.candidates)
             for index, day in sorted(days.items())
         )
+    lodging_hints = [
+        f"{index + 1}일차: {', '.join(candidate.name for candidate in retained.lodgings)}"
+        for index, retained in sorted(retained_anchors.items())
+        if retained.lodgings
+    ]
+    if lodging_hints:
+        feedback += (
+            "\n이미 제안한 일차별 숙소: " + "; ".join(lodging_hints)
+            + "\n인접 날짜의 방문 권역이 같거나 가까우면 숙소를 옮기지 말고 기존 후보를 우선하세요."
+        )
     semaphore = asyncio.Semaphore(5)
     errors: dict[int, Exception] = {}
 
     async def one(index: int) -> None:
-        nonlocal anchors
+        retained = retained_anchors.get(index, AnchorCandidates())
+        transport = retained_travel.get(index, DayTravelEstimate())
+        arrival_day, departure_day = index == 0, index == last_index
+        arrival_allowed = airports_required is not False and arrival_day and (
+            transport.arrival_transport is None or transport.arrival_transport.mode == "air"
+        )
+        departure_allowed = airports_required is not False and departure_day and (
+            transport.departure_transport is None or transport.departure_transport.mode == "air"
+        )
+        lodging_required = index < last_index
         async with semaphore:
             for attempt in range(2):
                 started = asyncio.get_running_loop().time()
@@ -203,22 +301,44 @@ async def draft_candidates(
                     result = await _draft_day_candidates(
                         request,
                         recent_ids,
-                        feedback,
+                        "\n".join(filter(None, (feedback, (day_feedback or {}).get(index)))),
                         day_index=index,
                         seed=seed,
                         deadline=deadline,
-                        day_hints=hints,
-                        generate_airports=index == anchor_day and need_airports,
-                        generate_lodgings=index == anchor_day and need_lodgings,
+                        area_plan=area_plan,
+                        generate_arrival_airports=arrival_allowed and not retained.arrival_airports,
+                        generate_departure_airports=departure_allowed and not retained.departure_airports,
+                        generate_lodgings=lodging_required and not retained.lodgings,
+                        estimate_arrival_transport=arrival_day and _needs_transport_estimate(transport.arrival_transport),
+                        estimate_departure_transport=departure_day and _needs_transport_estimate(transport.departure_transport),
+                        estimate_lodging=lodging_required and transport.lodging_cost is None,
+                        retained_estimates=transport,
                     )
-                    days[index] = result.days[0]
-                    if index == anchor_day:
-                        anchors = AnchorCandidates(
-                            airports=result.anchor_candidates.airports
-                            if need_airports else anchors.airports,
-                            lodgings=result.anchor_candidates.lodgings
-                            if need_lodgings else anchors.lodgings,
-                        )
+                    day = result.days[0]
+                    proposed = day.anchor_candidates
+                    costs = day.travel_estimate
+                    arrival = _retain_transport(transport.arrival_transport, costs.arrival_transport) if arrival_day else None
+                    departure = _retain_transport(transport.departure_transport, costs.departure_transport) if departure_day else None
+                    travel_estimate = DayTravelEstimate(
+                        arrival_transport=arrival,
+                        departure_transport=departure,
+                        lodging_cost=(transport.lodging_cost or costs.lodging_cost) if lodging_required else None,
+                    )
+                    anchors = AnchorCandidates(
+                        arrival_airports=(retained.arrival_airports or proposed.arrival_airports)
+                        if arrival_allowed and (arrival is None or arrival.mode == "air") else [],
+                        departure_airports=(retained.departure_airports or proposed.departure_airports)
+                        if departure_allowed and (departure is None or departure.mode == "air") else [],
+                        lodgings=(retained.lodgings or proposed.lodgings) if lodging_required else [],
+                    )
+                    area = area_plan[index]
+                    candidates = (
+                        [candidate.model_copy(update={"planned_area": area.label[:100]}) for candidate in day.candidates]
+                        if area.neighborhood else day.candidates
+                    )
+                    days[index] = day.model_copy(update={
+                        "anchor_candidates": anchors, "candidates": candidates, "travel_estimate": travel_estimate,
+                    })
                     errors.pop(index, None)
                     return
                 except Exception as error:
@@ -251,12 +371,11 @@ async def draft_candidates(
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
     if errors or len(days) != request.tripCondition.totalDays:
-        raise PartialDraftError(days, errors, anchor_candidates=anchors)
+        raise PartialDraftError(days, errors)
     return CourseDraft(
         title=f"{request.tripCondition.destinationCity} {request.tripCondition.totalDays}일 여행",
         tags=[],
         days=[days[index] for index in range(request.tripCondition.totalDays)],
-        anchor_candidates=anchors,
     )
 
 

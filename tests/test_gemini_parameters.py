@@ -14,6 +14,7 @@ from openai import APIStatusError
 from pydantic import ValidationError
 
 from app.agent import course_drafting, taste_profile_chains
+from app.agent.course_area_plan import DayAreaPlan
 from app.core.config import settings
 from app.core.llm import get_abto
 from app.schemas.course import CourseRequestSchema
@@ -144,22 +145,36 @@ async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(o
     if operation == 'candidates':
         assert body['reasoning_effort'] == 'low'
         assert body['max_completion_tokens'] == 5000
-        candidate_schema = body['response_format']['json_schema']['schema']
+        response_schema = body['response_format']['json_schema']
+        assert response_schema['name'] == 'CourseDraft'
+        assert response_schema['strict'] is False
+        candidate_schema = response_schema['schema']
+        assert not re.search(
+            r'"(?:minItems|maxItems|minLength|maxLength|minimum|maximum|exclusiveMinimum|exclusiveMaximum|pattern)"\s*:',
+            json.dumps(candidate_schema),
+        )
         assert 'reason' not in candidate_schema['properties']
         assert 'reason' not in candidate_schema['$defs']['Candidate']['properties']
+        assert candidate_schema['$defs']['Candidate']['properties']['display_name']['type'] == 'string'
         messages = ' '.join(message['content'] for message in body['messages'])
         assert 'reason은 25자' not in messages and '코드에서 재구성' not in messages
         assert 'reason이나 memo를 작성하지 마세요' in messages
         assert 'language: ko' in messages and 'language: en-US' not in messages
         assert '제목, 태그는 항상 한국어로 작성하세요' in messages
+        assert 'anchor_candidates' not in candidate_schema['properties']
+        assert 'anchor_candidates' in candidate_schema['$defs']['DraftDay']['properties']
+        assert 'travel_estimate' in candidate_schema['$defs']['DraftDay']['properties']
+        assert set(candidate_schema['$defs']['DayTravelEstimate']['properties']) == {
+            'arrival_transport', 'departure_transport', 'lodging_cost',
+        }
+        assert set(candidate_schema['$defs']['TransportEstimate']['properties']) == {'mode', 'cost_krw'}
         anchor_schema = candidate_schema['$defs']['AnchorCandidates']
-        assert set(anchor_schema['properties']) == {'airports', 'lodgings'}
-        assert all(field['maxItems'] == 2 for field in anchor_schema['properties'].values())
+        assert set(anchor_schema['properties']) == {'arrival_airports', 'departure_airports', 'lodgings'}
         assert set(candidate_schema['$defs']['AirportCandidate']['properties']) == {
-            'name', 'english_name', 'iata_code',
+            'name', 'english_name', 'display_name', 'iata_code',
         }
         assert set(candidate_schema['$defs']['NamedLodgingCandidate']['properties']) == {
-            'name', 'english_name',
+            'name', 'english_name', 'display_name',
         }
     else:
         assert 'reasoning_effort' not in body
@@ -169,13 +184,22 @@ async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(o
 
 
 @pytest.mark.asyncio
-async def test_airport_and_lodging_proposals_share_the_existing_candidate_wire_request(offline_wire):
+async def test_anchors_estimated_costs_and_shared_plan_use_the_existing_wire_request(offline_wire, mocker):
     requests = []
     output = output_for('candidates')
-    output['anchor_candidates'] = {
-        'airports': [{'name': '하네다 공항', 'english_name': 'Haneda Airport', 'iata_code': 'HND'}],
-        'lodgings': [{'name': '검증할 숙소', 'english_name': 'Unverified Property'}],
+    output['days'][0]['candidates'][0] = {
+        'name': '東京国立博物館', 'english_name': 'Tokyo National Museum',
+        'display_name': '도쿄 국립박물관', 'category': 'museum',
     }
+    output['days'][0]['anchor_candidates'] = {
+        'arrival_airports': [{'name': '羽田空港', 'english_name': 'Haneda Airport',
+                              'display_name': '하네다 공항', 'iata_code': 'HND'}],
+        'lodgings': [{'name': '東京ホテル', 'english_name': 'Tokyo Hotel', 'display_name': '도쿄 호텔'}],
+    }
+    output['days'][0]['travel_estimate'] = {
+        'arrival_transport': {'mode': 'air', 'cost_krw': 259_000}, 'lodging_cost': 97_000,
+    }
+    mocker.patch.object(settings, 'MYREALTRIP_ADULTS', 2)
 
     def respond(request):
         requests.append(request)
@@ -189,17 +213,37 @@ async def test_airport_and_lodging_proposals_share_the_existing_candidate_wire_r
     })
     result = await course_drafting._draft_day_candidates(
         request, [], day_index=0, seed='offline',
-        generate_airports=True, generate_lodgings=True,
-        day_hints=['1일차 동쪽', '2일차 서쪽', '3일차 도심'],
+        generate_arrival_airports=True, generate_lodgings=True,
+        estimate_arrival_transport=True, estimate_lodging=True,
+        area_plan=tuple(DayAreaPlan(base_city='도쿄', neighborhood=name) for name in ('우에노', '아사쿠사', '긴자')),
     )
     assert len(requests) == 1
     body = json.loads(requests[0].content)
     prompt = '\n'.join(message['content'] for message in body['messages'])
-    assert '전체 여행의 anchor_candidates도 함께 제안' in prompt
-    assert '3일차 도심' in prompt and '900000' in prompt and '도쿄' in prompt
-    assert '관광·식사 후보 9~10개와 최소 방문 5곳' in prompt
-    assert result.anchor_candidates.airports[0].iata_code == 'HND'
-    assert result.anchor_candidates.lodgings[0].name == '검증할 숙소'
+    assert 'arrival_airports는 항공 이동일 때 첫날 여행지 도착 공항 1~2개' in prompt
+    assert 'departure_airports는 빈 배열' in prompt
+    assert 'lodgings는 이번 일차 저녁 이후에 숙박할 개별 숙소 1~2개' in prompt
+    assert 'days[0].travel_estimate에서 작성할 항목: arrival_transport, lodging_cost.' in prompt
+    assert '편도 이동비는 성인 2명 합계, 숙박비는 객실 1개 1박' in prompt
+    assert '이번 일차 거점 도시 / 방문 동네: 도쿄 / 우에노' in prompt
+    shared_plan = prompt.split('전체 날짜 공통 거점 계획: ', 1)[1].splitlines()[0]
+    assert json.loads(shared_plan) == [
+        {'day': index, 'base_city': '도쿄', 'neighborhood': name}
+        for index, name in enumerate(('우에노', '아사쿠사', '긴자'), start=1)
+    ]
+    assert '900000' in prompt
+    assert '관광·식사 후보와 최소 방문 기준을 그대로 확보' in prompt
+    assert 'display_name' in prompt
+    assert result.days[0].candidates[0].name == '東京国立博物館'
+    assert result.days[0].candidates[0].display_name == '도쿄 국립박물관'
+    anchors = result.days[0].anchor_candidates
+    assert anchors.arrival_airports[0].iata_code == 'HND'
+    assert anchors.arrival_airports[0].display_name == '하네다 공항'
+    assert anchors.lodgings[0].display_name == '도쿄 호텔'
+    costs = result.days[0].travel_estimate
+    assert costs.arrival_transport is not None and costs.arrival_transport.mode == 'air'
+    assert costs.arrival_transport.cost_krw == 259_000
+    assert costs.departure_transport is None and costs.lodging_cost == 97_000
     assert body['max_completion_tokens'] == 5000
     assert all(client.is_closed for client in clients)
 
@@ -242,6 +286,40 @@ async def test_invalid_daily_output_closes_clients(offline_wire):
     clients = offline_wire(lambda _: completion({'title': '후보', 'days': []}))
     with pytest.raises(OutputParserException, match='assigned day'):
         await invoke('candidates')
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
+async def test_daily_candidate_limit_is_checked_after_receiving_the_model_response(offline_wire):
+    output = output_for('candidates')
+    output['days'][0]['candidates'] = [{'name': f'장소 {index}'} for index in range(11)]
+    clients = offline_wire(lambda _: completion(output))
+
+    with pytest.raises(ValidationError) as caught:
+        await invoke('candidates')
+
+    error, = caught.value.errors()
+    assert (error['loc'], error['type']) == (('days', 0, 'candidates'), 'too_long')
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
+async def test_invalid_optional_costs_do_not_invalidate_daily_candidates(offline_wire):
+    output = output_for('candidates')
+    output['days'][0]['travel_estimate'] = {
+        'arrival_transport': {'mode': 'air', 'cost_krw': 2**53},
+        'departure_transport': {'mode': 'ground', 'cost_krw': 67_000},
+        'lodging_cost': -1,
+    }
+    clients = offline_wire(lambda _: completion(output))
+
+    result = await invoke('candidates')
+
+    day, = result.days
+    assert [candidate.name for candidate in day.candidates] == ['국립중앙박물관', '서울숲']
+    assert day.travel_estimate.arrival_transport.cost_krw is None
+    assert day.travel_estimate.departure_transport.cost_krw == 67_000
+    assert day.travel_estimate.lodging_cost is None
     assert all(client.is_closed for client in clients)
 
 
