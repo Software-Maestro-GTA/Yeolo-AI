@@ -14,6 +14,11 @@ def normalize_area(value: str) -> str:
     return ' '.join(unicodedata.normalize('NFKC', value).casefold().split())
 
 
+def normalize_place_name(value: str) -> str:
+    """Return a place-name lookup key without case, spacing, or punctuation."""
+    return ''.join(char for char in normalize_area(value) if char.isalnum())
+
+
 def _overlap(current: set[str], previous: set[str]) -> float:
     return len(current & previous) / min(len(current), len(previous)) if current and previous else 0.
 

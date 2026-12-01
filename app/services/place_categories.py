@@ -1,11 +1,5 @@
-"""Map verified provider place types to visit, lodging and airport categories.
+"""Map raw itinerary categories to the stable public app categories."""
 
-This presentation mapping makes no provider or model calls. Planning and meal
-validation keep using the original verified type; display groups do not establish
-popularity, a night view, facilities or the availability of a particular activity.
-"""
-
-from collections.abc import Collection
 from typing import Literal, cast
 
 PlaceCategoryCode = Literal[
@@ -76,27 +70,16 @@ _TYPE_TO_CATEGORY: dict[str, PlaceCategoryCode] = {
 }
 
 
-def map_actual_place_category(category: str, provider_types: Collection[str] = ()) -> PlaceCategoryCode:
-    """Group a verified raw provider type for the public place response.
+def map_actual_place_category(category: str) -> PlaceCategoryCode:
+    """Map a proposed category or an existing app code to a public category.
 
     Args:
-        category: Actual provider type selected during venue verification.
-            A proposed category, place name or visit time is not evidence.
-        provider_types: Additional types returned in the same Essentials lookup.
-            Only a generic tourist attraction needs these for a more specific group.
-
+        category: Itinerary role selected during candidate generation.
     Returns:
-        A stable app category code. Existing public codes remain unchanged.
-        Named restaurant subtypes map to ``FOOD``;
-        ``dessert_restaurant`` maps to ``CAFE`` before that suffix rule. Unmapped
-        types use the general ``SPOT`` group without claiming a special trait.
+        A stable category code, defaulting to SPOT for unknown roles.
     """
     if category in PLACE_CATEGORY_LABELS:
         return cast(PlaceCategoryCode, category)
-    if category == 'tourist_attraction':
-        for group in ('CULTURE', 'NATURE', 'ACTIVITY', 'NIGHTLIFE', 'CAFE', 'FOOD'):
-            if any(kind in _CATEGORY_TYPES[group] for kind in provider_types):
-                return cast(PlaceCategoryCode, group)
     mapped = _TYPE_TO_CATEGORY.get(category)
     if mapped is not None:
         return mapped

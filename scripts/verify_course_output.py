@@ -11,6 +11,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -30,18 +31,14 @@ def validate_output(request: dict, result: dict) -> dict:
         request: Original API request dictionary.
         result: Collected SSE result containing events, completed and course.
     Returns:
-        Report with passed, errors, warnings, days and stops. Provider authenticity,
-        opening hours, internal visit timing and subjective quality are not proven.
-        App category groups cannot establish lunch/dinner service or official names.
-        Visit timing and raw provider types are checked inside the graph before
-        public serialization and are not reconstructed from display groups.
-        Missing visit-copy pairs are warnings; partial pairs are errors.
-        Route guidance may be null when actual navigation is unavailable.
+        Report with passed, errors, warnings, days and stops. Display categories
+        and IDs describe the proposed itinerary. These checks do not establish
+        provider authenticity, opening hours, travel feasibility or quality.
+        Missing or partial visit copy is reported as a warning.
     """
     from pydantic import ValidationError
 
     from app.schemas.course import CourseRequestSchema, CourseSchema
-    from app.services.course_routing import is_unknown_route, usable_route
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -70,12 +67,10 @@ def validate_output(request: dict, result: dict) -> dict:
             if set(raw_day) != {'day', 'date', 'stops'}:
                 errors.append('Unexpected or missing day response fields')
             for raw_stop in raw_day['stops']:
-                if set(raw_stop) != {'sequence', 'stayMinutes', 'memo', 'reason', 'cost', 'place', 'transportToNext'}:
+                if set(raw_stop) != {'sequence', 'stayMinutes', 'memo', 'reason', 'cost', 'place'}:
                     errors.append('Unexpected or missing stop response fields')
-                if set(raw_stop['place']) != {'googlePlaceId', 'placeName', 'category', 'latitude', 'longitude'}:
+                if set(raw_stop['place']) != {'placeId', 'placeName', 'category'}:
                     errors.append('Unexpected or missing place response fields')
-                if set(raw_stop['transportToNext']) != {'type', 'distance', 'minutes', 'memo'}:
-                    errors.append('Unexpected or missing transport response fields')
     except (ValidationError, ValueError) as exc:
         errors.append('Schema/calendar validation failed: ' + type(exc).__name__)
         return report
@@ -92,7 +87,7 @@ def validate_output(request: dict, result: dict) -> dict:
     report['days'] = len(days)
     if len(days) != trip.totalDays:
         errors.append('Wrong number of days')
-    seen: set[str] = set()
+    seen: dict[str, str] = {}
     for index, day in enumerate(days, 1):
         prefix = f'Day {index}'
         if day.day != index or day.date != (start + timedelta(days=index-1)).isoformat():
@@ -106,32 +101,21 @@ def validate_output(request: dict, result: dict) -> dict:
             place = stop.place
             if stop.sequence != seq:
                 errors.append(f'{label}: sequence mismatch')
-            if not place.placeId.strip() or place.placeId in seen:
+            previous_category = seen.get(place.placeId)
+            repeated_anchor = previous_category == place.category and place.category in {'AIRPORT', 'LODGING'}
+            if not re.fullmatch(r'[A-Za-z0-9_-]+', place.placeId) or (previous_category and not repeated_anchor):
                 errors.append(f'{label}: missing/duplicate place ID')
-            seen.add(place.placeId)
+            seen[place.placeId] = place.category
             if not place.placeName.strip():
                 errors.append(f'{label}: missing place name')
-            if not math.isfinite(place.latitude) or not -90 <= place.latitude <= 90 or not math.isfinite(place.longitude) or not -180 <= place.longitude <= 180:
-                errors.append(f'{label}: invalid coordinates')
             food_stops += int(place.category == 'FOOD')
             has_reason, has_memo = bool(stop.reason.strip()), bool(stop.memo.strip())
             if has_reason != has_memo:
                 warnings.append(f'{label}: one visit copy field unavailable; approved text retained')
             elif not has_reason:
                 warnings.append(f'{label}: grounded visit copy unavailable')
-            route = stop.transportToNext
-            if route.type in {'none', 'unknown'} and route.memo is not None:
-                errors.append(f'{label}: guidance without a measured route')
-            if seq == len(day.stops):
-                if route.type != 'none' or route.minutes not in {None, 0} or route.distance not in {None, 0}:
-                    errors.append(f'{label}: invalid final route')
-            else:
-                if not usable_route(route):
-                    errors.append(f'{label}: invalid route')
-                elif is_unknown_route(route):
-                    warnings.append(f'{label}: transfer unavailable; travel feasibility is unconfirmed')
         if food_stops < 2:
-            warnings.append(f'{prefix}: {food_stops} FOOD stops; review meal coverage using internal provider categories')
+            warnings.append(f'{prefix}: {food_stops} FOOD stops; review meal coverage')
     for trace in result.get('local_traces', []):
         if trace.get('error') or not trace.get('ended'):
             errors.append('Local graph trace did not end successfully')

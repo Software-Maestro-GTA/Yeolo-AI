@@ -10,9 +10,6 @@ import pytest
 from app.agent import course_drafting
 from app.agent.course_state import Candidate, CourseDraft, DraftDay
 from app.agent.tools.verified_maps import InternalPlaceSchema as PlaceSchema
-from app.agent.tools.verified_maps import (
-    InternalTransportSchema as TransportToNextSchema,
-)
 from app.schemas.course import CourseRequestSchema
 
 
@@ -28,8 +25,8 @@ def trip_request():
 def daily_draft(index):
     return CourseDraft(title='검증할 여행 후보', reason='문화와 휴식', days=[DraftDay(candidates=[
         Candidate(name=f'{index}-미술관'), Candidate(name=f'{index}-공원'),
-        Candidate(name=f'{index}-역사관'), Candidate(name=f'{index}-점심', meal='lunch'),
-        Candidate(name=f'{index}-저녁', meal='dinner'),
+        Candidate(name=f'{index}-역사관'), Candidate(name=f'{index}-점심', meal='lunch', category='restaurant'),
+        Candidate(name=f'{index}-저녁', meal='dinner', category='restaurant'),
     ])])
 
 
@@ -183,16 +180,18 @@ def graph_with_days(mocker, tmp_path, trip_request, *, aliases=False, alternativ
             identifier = f'places/{slot}' if index < 2 else f'places/alternate-{slot}'
             if aliases and index == 1:
                 identifier = identifier.removeprefix('places/')
-            places[candidate.name] = VerifiedPlace(PlaceSchema(placeId=identifier, placeName=candidate.name, category='restaurant' if candidate.meal != 'none' else 'museum', address='東京都千代田区', latitude=35.68 + slot * .001, longitude=139.76))
+            places[candidate.name] = VerifiedPlace(PlaceSchema(placeId=identifier, placeName=candidate.name, category='restaurant' if candidate.meal != 'none' else 'museum'))
     if alternatives:
-        first = DraftDay(candidates=first.candidates + extra.candidates)
-    mocker.patch('app.agent.course_nodes.draft_candidates', new_callable=AsyncMock, return_value=CourseDraft(title='도쿄', reason='문화 여행', days=[first, second]))
+        second = DraftDay(candidates=second.candidates + extra.candidates)
+    proposals = CourseDraft(title='도쿄', days=[first, second])
+    model = mocker.patch('app.agent.course_nodes.draft_candidates', new_callable=AsyncMock, return_value=proposals)
+    mocker.patch('app.agent.course_nodes.write_place_copy', side_effect=lambda request, course, **kwargs: course)
     provider = mocker.Mock()
-    provider.resolve_destination = AsyncMock(return_value=Destination(country_code='JP', south=35, north=36, west=139, east=140))
+    provider.resolve_destination = AsyncMock(return_value=Destination(country_name='일본'))
     provider.search = AsyncMock(side_effect=lambda candidate, destination: places[candidate.name])
-    provider.route = AsyncMock(return_value=TransportToNextSchema(type='walking', distance=500, minutes=10, cost=0, memo='검증된 보행 경로'))
+    provider.route = AsyncMock(side_effect=AssertionError('Generation must never request Routes'))
     history = CourseHistory(path=tmp_path / 'history.sqlite3')
-    return provider, history, first, second, extra, places
+    return provider, history, model
 
 
 @pytest.mark.asyncio
@@ -202,12 +201,9 @@ async def test_same_verified_id_with_resource_prefix_cannot_appear_on_two_days(m
     from app.services.course_history import history_key
 
     provider, history, *_ = graph_with_days(mocker, tmp_path, trip_request, aliases=True)
-    updates = []
     with pytest.raises(CourseGenerationError):
-        async for update in build_course_graph(provider, history).astream({'request': trip_request, 'attempt': 0}, stream_mode='updates'):
-            updates.append(update)
-    verified = next(update['verify_places'] for update in updates if 'verify_places' in update)
-    assert all(len(verified['candidate_pools'][index]) == 5 for index in range(2))
+        await build_course_graph(provider, history).ainvoke({'request': trip_request, 'attempt': 0})
+    provider.route.assert_not_awaited()
     assert await history.recent(history_key(trip_request)) == []
 
 
@@ -215,56 +211,52 @@ async def test_same_verified_id_with_resource_prefix_cannot_appear_on_two_days(m
 async def test_overlapping_day_pools_choose_disjoint_alternative_before_redrafting(mocker, tmp_path, trip_request):
     from app.agent.course_graph import build_course_graph
 
-    provider, history, first, second, extra, places = graph_with_days(mocker, tmp_path, trip_request, alternatives=True)
-    def plans(available, day_date, *args, **kwargs):
-        choices = [first.candidates[:5], extra.candidates] if day_date == date(2026, 10, 17) else [second.candidates]
-        return [[(candidate, places[candidate.name]) for candidate in choice] for choice in choices]
-    mocker.patch('app.agent.course_nodes._day_plans', side_effect=plans)
+    provider, history, model = graph_with_days(mocker, tmp_path, trip_request, alternatives=True)
     result = await build_course_graph(provider, history).ainvoke({'request': trip_request, 'attempt': 0})
     days = result['course'].itinerary.days
     ids = [stop.place.placeId.removeprefix('places/') for day in days for stop in day.stops]
     assert len(ids) == len(set(ids)) == 10
     assert [day.date for day in days] == [(date(2026, 10, 17) + timedelta(days=index)).isoformat() for index in range(2)]
-    assert all('alternate-' in stop.place.placeId for stop in days[0].stops)
+    assert all('alternate-' in stop.place.placeId for stop in days[1].stops)
+    model.assert_awaited_once()
+    provider.route.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_distinct_days_verify_routes_concurrently_and_keep_calendar_order(mocker, tmp_path, trip_request):
+async def test_distinct_days_keep_calendar_order_when_id_search_finishes_out_of_order(mocker, tmp_path, trip_request):
     from app.agent.course_graph import build_course_graph
     from app.agent.tools.verified_maps import Destination, VerifiedPlace
     from app.services.course_history import CourseHistory
 
     trip_request.tripCondition.totalDays = 5
-    draft = CourseDraft(title='도쿄 문화 여행', reason='문화와 휴식', days=[daily_draft(index).days[0] for index in range(5)])
+    draft = CourseDraft(title='도쿄 문화 여행', days=[daily_draft(index).days[0] for index in range(5)])
     mocker.patch('app.agent.course_nodes.draft_candidates', new_callable=AsyncMock, return_value=draft)
+    mocker.patch('app.agent.course_nodes.write_place_copy', side_effect=lambda request, course, **kwargs: course)
     provider = mocker.Mock()
-    provider.resolve_destination = AsyncMock(return_value=Destination(country_code='JP', south=35, north=36, west=139, east=140))
-    places = {candidate.name: VerifiedPlace(PlaceSchema(placeId=f'places/{candidate.name}', placeName=candidate.name, category='restaurant' if candidate.meal != 'none' else 'museum', address='東京都千代田区', latitude=35.68 + slot * .001, longitude=139.76)) for day in draft.days for slot, candidate in enumerate(day.candidates)}
-    provider.search = AsyncMock(side_effect=lambda candidate, destination: places[candidate.name])
-    active = peak = 0
-    active_days = set()
-    async def route(left, right, **kwargs):
-        nonlocal active, peak
-        index = int(left.place.placeName[0])
-        assert right.place.placeName.startswith(str(index))
-        assert index not in active_days, 'Route departure time depends on the previous edge within a day'
-        active_days.add(index)
-        active += 1
-        peak = max(peak, active)
-        try:
-            await asyncio.sleep(.001 * (5 - index))
-            return TransportToNextSchema(type='walking', distance=500, minutes=10, cost=0, memo='검증된 보행 경로')
-        finally:
-            active -= 1
-            active_days.remove(index)
-    provider.route = AsyncMock(side_effect=route)
-    result = await build_course_graph(provider, CourseHistory(path=tmp_path / 'history.sqlite3')).ainvoke({'request': trip_request, 'attempt': 0})
+    provider.resolve_destination = AsyncMock(return_value=Destination(country_name='일본'))
+    completed = []
+    ids = {candidate.name: f'venue-{index}-{slot}' for index, day in enumerate(draft.days)
+           for slot, candidate in enumerate(day.candidates)}
+
+    async def search(candidate, destination):
+        index = int(candidate.name[0])
+        await asyncio.sleep(.003 if index == 0 else 0)
+        completed.append(index)
+        category = 'restaurant' if candidate.meal != 'none' else 'museum'
+        return VerifiedPlace(PlaceSchema(placeId=ids[candidate.name], placeName=candidate.name, category=category))
+
+    provider.search = AsyncMock(side_effect=search)
+    provider.route = AsyncMock(side_effect=AssertionError('Generation must never request Routes'))
+    result = await build_course_graph(provider, CourseHistory(path=tmp_path / 'history.sqlite3')).ainvoke(
+        {'request': trip_request, 'attempt': 0},
+    )
     days = result['course'].itinerary.days
-    assert 2 <= peak <= 6 and active == 0
+    assert completed[0] != 0
     assert [day.day for day in days] == list(range(1, 6))
     assert [day.date for day in days] == [(date(2026, 10, 17) + timedelta(days=index)).isoformat() for index in range(5)]
-    assert all(len(day.stops) >= 5 for day in days)
+    assert all(len(day.stops) == 5 for day in days)
     assert all(stop.place.placeName.startswith(str(index)) for index, day in enumerate(days) for stop in day.stops)
+    provider.route.assert_not_awaited()
 
 
 @pytest.mark.asyncio

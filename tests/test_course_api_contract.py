@@ -1,28 +1,21 @@
 """Verify API-AI-2 through HTTP, the real graph and final SSE serialization.
 
-LLM proposals, Maps HTTP and optional quotes are isolated; endpoint, service,
+LLM proposals and Maps HTTP are isolated; endpoint, service,
 planning, history and public response serialization remain real.
 """
 
 import json
 import logging
 import math
-from collections import Counter
 from copy import deepcopy
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
-from app.agent.course_state import Candidate
-from app.agent.tools.verified_maps import Destination, VerifiedMapsProvider
+from app.agent.tools.verified_maps import VerifiedMapsProvider
 from app.core.config import settings
 from app.main import app
-from app.services.myrealtrip_quotes import (
-    MyRealTripQuoteProvider,
-    QuoteItem,
-    TripQuotes,
-)
 from tests.test_course_graph import graph_dependencies as _graph_dependencies
 
 graph_dependencies = _graph_dependencies
@@ -62,9 +55,7 @@ def parse_sse(response):
     return frames
 
 
-def assert_number(value, *, nullable=False):
-    if nullable and value is None:
-        return
+def assert_number(value):
     assert type(value) in (int, float) and math.isfinite(value)
 
 
@@ -90,7 +81,7 @@ def assert_complete_contract(payload):
         assert isinstance(day["date"], str)
         assert isinstance(day["stops"], list) and day["stops"]
         for stop in day["stops"]:
-            assert set(stop) == {"sequence", "stayMinutes", "memo", "reason", "cost", "place", "transportToNext"}
+            assert set(stop) == {"sequence", "stayMinutes", "memo", "reason", "cost", "place"}
             for key in ("sequence", "stayMinutes", "cost"):
                 assert_number(stop[key])
             assert stop["cost"] >= 0 and stop["stayMinutes"] > 0
@@ -98,42 +89,26 @@ def assert_complete_contract(payload):
                 assert isinstance(stop[key], str)
             # Missing reviewed copy is explicit; neither field is fabricated.
             place = stop["place"]
-            assert set(place) == {"googlePlaceId", "placeName", "category", "latitude", "longitude"}
-            assert all(isinstance(place[key], str) and place[key] for key in ("googlePlaceId", "placeName"))
+            assert set(place) == {"placeId", "placeName", "category"}
+            assert all(isinstance(place[key], str) and place[key] for key in ("placeId", "placeName"))
             assert place["category"] in CATEGORIES
-            assert_number(place["latitude"])
-            assert_number(place["longitude"])
-            transfer = stop["transportToNext"]
-            assert set(transfer) == {"type", "distance", "minutes", "memo"}
-            assert transfer["type"] in {"walking", "transit", "driving", "taxi", "unknown", "none"}
-            if transfer["type"] == "unknown":
-                assert transfer["distance"] is transfer["minutes"] is None
-            assert_number(transfer["distance"], nullable=True)
-            assert_number(transfer["minutes"], nullable=True)
-            assert transfer["memo"] is None or isinstance(transfer["memo"], str)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('route_failure,place_failure,copy_available', [
-    (None, None, False), ('taxi_only', None, False), ('empty', None, False), ('503', None, False), ('malformed', None, False),
-    ('403', None, False), ('timeout', None, False), (None, 'stale_candidate', False),
-    (None, 'malformed_candidate', False), (None, 'wrong_id_candidate', False),
-    (None, 'stale_destination', False), (None, None, True), (None, None, 'reason_only'),
-    (None, None, 'raw_guidance'),
+@pytest.mark.parametrize(('copy_available', 'country_label', 'total_cost'), [
+    (False, '대한민국', 35_000),
+    (True, 'South Korea', 35_000),
+    ('reason_only', '대한민국', 35_000),
+    pytest.param(False, 'New Country Label', 35_000, id='country-name-without-a-fixed-price'),
 ])
 async def test_production_endpoint_graph_and_serializer_emit_exact_public_contract(
-    api_request, graph_dependencies, mocker, route_failure, place_failure, copy_available, caplog,
+    api_request, graph_dependencies, mocker, copy_available, country_label, total_cost, caplog,
 ):
-    """Exercise final serialization with real verified IDs, types and routes."""
+    """Exercise the HTTP boundary with Google ID results and optional approved copy."""
     caplog.set_level('INFO')
     api_request['language'] = 'ja'
+    api_request['tripCondition']['destinationCountry'] = country_label
     _, _, llm, draft, venues = graph_dependencies
-    original_guidance = '菸廠路에서 市民大道五段14巷 방면 서쪽으로 걷기 목적지는 길의 오른쪽에 있습니다.'
-    if copy_available == 'raw_guidance':
-        from app.services.course_localization import localize_course
-
-        mocker.patch('app.agent.course_nodes.localize_course', side_effect=localize_course)
-        gateway = mocker.patch('app.services.course_localization.get_abto', side_effect=AssertionError('No route translation'))
     if copy_available:
         async def approved_copy(request, course, **kwargs):
             for day in course.itinerary.days:
@@ -143,74 +118,26 @@ async def test_production_endpoint_graph_and_serializer_emit_exact_public_contra
             return course
 
         mocker.patch('app.agent.course_nodes.write_place_copy', side_effect=approved_copy)
-    search_ids = {"대한민국": "country-KR", "서울, 대한민국": "city-Seoul"}
-    records = {
-        "country-KR": {"id": "country-KR", "types": ["country", "political"],
-                       "addressComponents": [{"longText": "대한민국", "shortText": "KR", "types": ["country"]}]},
-        "city-Seoul": {"id": "city-Seoul", "types": ["locality", "political"],
-                       "addressComponents": [{"longText": "대한민국", "shortText": "KR", "types": ["country"]},
-                                             {"longText": "Seoul", "types": ["locality"]}],
-                       "viewport": {"low": {"latitude": 37.3, "longitude": 126.7},
-                                    "high": {"latitude": 37.8, "longitude": 127.3}}},
-    }
+
+    aliases = {candidate.name: candidate.english_name for candidate in draft.days[0].candidates}
+    search_ids = {}
     for name, venue in venues.items():
-        place = venue.place
-        identifier = place.placeId.removeprefix("places/")
-        search_ids[f'{name}, Seoul, 대한민국'] = identifier
-        search_ids[f'{place.placeEngName}, Seoul, 대한민국'] = identifier
-        records[identifier] = {
-            "id": identifier, "types": [place.category, "point_of_interest", "establishment"],
-            "formattedAddress": place.address,
-            "addressComponents": [{"shortText": "KR", "types": ["country"]}],
-            "location": {"latitude": place.latitude, "longitude": place.longitude},
-        }
-    if place_failure and place_failure.endswith('_candidate'):
-        draft.days[0].candidates.append(Candidate(name='조회불가명소', stay_minutes=60))
-        search_ids['조회불가명소, Seoul, 대한민국'] = 'unavailable-venue'
-    calls = []
+        identifier = venue.place.placeId.removeprefix('places/')
+        search_ids[name] = identifier
+        if alias := aliases[name]:
+            search_ids[alias] = identifier
+    searches = []
 
     def respond(outgoing):
-        calls.append(outgoing)
-        mask = outgoing.headers["X-Goog-FieldMask"]
-        if outgoing.url.path.endswith(":searchText"):
-            assert mask == "places.id"
-            query = json.loads(outgoing.content)["textQuery"]
-            if place_failure == 'stale_destination' and query == '대한민국':
-                return httpx.Response(200, json={'places': [{'id': 'country-KR'}, {'id': 'deleted-country'}]})
-            return httpx.Response(200, json={"places": [{"id": search_ids[query]}]})
-        if outgoing.method == "GET":
-            fields = set(mask.split(","))
-            assert fields <= {"id", "addressComponents", "formattedAddress", "location", "types", "viewport"}
-            identifier = outgoing.url.path.rsplit("/", 1)[-1]
-            if identifier == 'deleted-country' or (identifier == 'unavailable-venue' and place_failure == 'stale_candidate'):
-                return httpx.Response(404, json={'error': {'code': 404}})
-            if identifier == 'unavailable-venue' and place_failure == 'malformed_candidate':
-                return httpx.Response(200, text='<html>invalid place</html>')
-            if identifier == 'unavailable-venue' and place_failure == 'wrong_id_candidate':
-                return httpx.Response(200, json={**records['city-Seoul'], 'id': 'unrelated-id'})
-            return httpx.Response(200, json={key: value for key, value in records[identifier].items() if key in fields})
-        assert outgoing.url.path.endswith(":computeRoutes")
-        route = json.loads(outgoing.content)
-        assert route["origin"]["placeId"] in records and route["destination"]["placeId"] in records
-        if route_failure == 'timeout':
-            raise httpx.ReadTimeout('offline route timeout', request=outgoing)
-        if route_failure in {'503', '403'}:
-            return httpx.Response(int(route_failure), json={'error': {'message': 'offline route failure'}})
-        if route_failure == 'malformed':
-            return httpx.Response(200, text='<html>unavailable</html>')
-        if route_failure == 'taxi_only' and route['travelMode'] != 'DRIVE':
-            return httpx.Response(200, json={'routes': []})
-        if copy_available == 'raw_guidance':
-            return httpx.Response(200, json={'routes': [{'duration': '720s', 'distanceMeters': 700,
-                'legs': [{'steps': [{'travelMode': route['travelMode'],
-                                    'navigationInstruction': {'instructions': original_guidance}}]}]}]})
-        return httpx.Response(200, json={'routes': []} if route_failure == 'empty'
-                              else {"routes": [{"duration": "720s", "distanceMeters": 700}]})
+        assert outgoing.method == "POST"
+        assert str(outgoing.url) == "https://places.googleapis.com/v1/places:searchText"
+        assert outgoing.headers["X-Goog-FieldMask"] == "places.id"
+        query = json.loads(outgoing.content)["textQuery"]
+        name, context = query.split(", ", 1)
+        assert context == f'서울, {country_label}'
+        searches.append(name)
+        return httpx.Response(200, json={"places": [{"id": search_ids[name]}]})
 
-    quote = mocker.patch.object(
-        MyRealTripQuoteProvider, "quote", new_callable=AsyncMock,
-        return_value=TripQuotes(QuoteItem("available", 100000), QuoteItem("not_applicable")),
-    )
     async with (
         httpx.AsyncClient(transport=httpx.MockTransport(respond)) as maps_client,
         httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
@@ -237,11 +164,11 @@ async def test_production_endpoint_graph_and_serializer_emit_exact_public_contra
         assert event == "progress" and set(data) == {"step", "message"}
         assert data["step"] == "GENERATING_ROUTE"
         assert isinstance(data["message"], str) and data["message"]
+
     assert_complete_contract(frames[-1][1])
     course = frames[-1][1]["course"]
-    # Seoul is the default departure city; a same-city day trip needs neither
-    # intercity transport nor a hotel, even if a supplier could return a price.
-    assert course["totalCost"] == 35000
+    assert course["destinationCountry"] == country_label
+    assert course["totalCost"] == total_cost
     assert course["startDate"] == course["itinerary"]["days"][0]["date"] == api_request["tripCondition"]["startDate"]
     assert course["totalDays"] == len(course["itinerary"]["days"]) == 1
     stops = course["itinerary"]["days"][0]["stops"]
@@ -251,43 +178,20 @@ async def test_production_endpoint_graph_and_serializer_emit_exact_public_contra
         assert all(stop['reason'].endswith('검토된 방문 경험') and stop['memo'].endswith('검토된 방문 행동') for stop in stops)
     else:
         assert all(stop['reason'] == stop['memo'] == '' for stop in stops)
-    assert len(stops) == 5 and len({stop["place"]["googlePlaceId"] for stop in stops}) == 5
-    assert {stop["place"]["googlePlaceId"] for stop in stops} == {
-        venue.place.placeId.removeprefix("places/") for venue in venues.values()
-    }
+    assert len(stops) == 5
+    assert {stop["place"]["placeId"] for stop in stops} == set(search_ids.values())
     assert [stop["sequence"] for stop in stops] == [1, 2, 3, 4, 5]
     assert {stop["place"]["placeName"] for stop in stops} == set(venues)
     assert {stop["place"]["category"] for stop in stops} == {"SPOT", "FOOD"}
-    if route_failure and route_failure != 'taxi_only':
-        assert all(stop['transportToNext'] == {'type': 'unknown', 'distance': None, 'minutes': None, 'memo': None}
-                   for stop in stops[:-1])
-    else:
-        assert all(stop["transportToNext"]["minutes"] == 12 for stop in stops[:-1])
-        if route_failure == 'taxi_only':
-            assert all(stop['transportToNext']['type'] == 'taxi' for stop in stops[:-1])
-    assert stops[-1]["transportToNext"] == {"type": "none", "distance": 0.0, "minutes": 0, "memo": None}
-    if copy_available == 'raw_guidance':
-        assert all(stop['transportToNext']['memo'] == original_guidance for stop in stops[:-1])
-        gateway.assert_not_called()
+    assert set(searches) == set(search_ids)
     llm.assert_awaited_once()
     assert llm.call_args.args[0].language == 'ko'
     assert factory.call_args.kwargs['language'] == 'ko'
-    quote.assert_not_awaited()
     factory.assert_called_once()
-    if not route_failure and not place_failure:
-        assert len(calls) == 23  # 12 ID searches + 7 Essentials lookups + 4 routes.
-    assert any(call.url.path.endswith(':computeRoutes') for call in calls)
-    if route_failure in {'503', 'timeout'}:
-        # One exhausted provider lookup per mode, two HTTP attempts each.
-        # An outage must not be retried again for every edge or candidate plan.
-        modes = Counter(json.loads(call.content)['travelMode'] for call in calls if call.url.path.endswith(':computeRoutes'))
-        assert modes == {'TRANSIT': 2, 'WALK': 2, 'DRIVE': 2}
-    if route_failure == '403':
-        assert sum(call.url.path.endswith(':computeRoutes') for call in calls) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("invalid", ["language", "budget", "preference", "calendar"])
+@pytest.mark.parametrize("invalid", ["language", "budget", "preference", "calendar", "destinationCity", "destinationCountry"])
 async def test_pre_stream_bad_request_matches_json_error_envelope(api_request, invalid):
     payload = deepcopy(api_request)
     if invalid == "language":
@@ -296,8 +200,10 @@ async def test_pre_stream_bad_request_matches_json_error_envelope(api_request, i
         payload["tripCondition"].pop("budget")
     elif invalid == "preference":
         payload["mbti"] = None
-    else:
+    elif invalid == "calendar":
         payload["tripCondition"]["startDate"] = "2027-02-30"
+    else:
+        payload["tripCondition"][invalid] = "  "
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post("/internal/ai/courses", json=payload, headers={"X-Internal-Api-Key": API_KEY})
     assert response.status_code == 400
@@ -327,16 +233,10 @@ async def test_pre_stream_server_configuration_error_matches_json_error_envelope
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["destination", "model"])
-async def test_post_stream_failure_closes_without_a_success_event(api_request, mocker, failure, caplog):
+async def test_post_stream_failure_closes_without_a_success_event(api_request, mocker, caplog):
     """Document current streaming errors; HTTP status cannot change after start."""
-    resolution = mocker.patch.object(VerifiedMapsProvider, "resolve_destination", new_callable=AsyncMock)
-    if failure == "destination":
-        resolution.side_effect = ValueError("No verifiable destination")
-    else:
-        resolution.return_value = Destination(country_code="KR", south=37.3, west=126.7, north=37.8, east=127.3)
-        mocker.patch("app.agent.course_nodes.draft_candidates", new_callable=AsyncMock,
-                     side_effect=RuntimeError("Model response failed; private diagnostic"))
+    mocker.patch("app.agent.course_nodes.draft_candidates", new_callable=AsyncMock,
+                 side_effect=RuntimeError("Model response failed; private diagnostic"))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post("/internal/ai/courses", json=api_request, headers={"X-Internal-Api-Key": API_KEY})
     assert response.status_code == 200
@@ -345,7 +245,7 @@ async def test_post_stream_failure_closes_without_a_success_event(api_request, m
     assert frames and all(event == "progress" for event, _ in frames)
     assert frames[-1][1] == {"step": "GENERATING_ROUTE", "message": "여행 코스를 완성하지 못했습니다. 잠시 후 다시 시도해 주세요."}
     assert all(set(data) == {"step", "message"} and data["step"] == "GENERATING_ROUTE" for _, data in frames)
-    assert "private diagnostic" not in response.text and "No verifiable destination" not in response.text
+    assert "private diagnostic" not in response.text
     record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
     assert record.outcome == 'failure' and record.status_code == 200
     assert record.failure_reason

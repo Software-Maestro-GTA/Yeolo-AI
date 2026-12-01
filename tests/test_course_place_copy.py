@@ -45,8 +45,7 @@ def copy_course():
             "sequence": sequence, "stayMinutes": 60, "cost": 0,
             "reason": f"{name}의 안전한 기존 추천 이유", "memo": f"{name}의 안전한 기존 방문 팁",
             "place": InternalPlaceSchema(placeId=f"places/verified-{sequence}", placeName=name,
-                                         category=category, address="대한민국 서울", latitude=37.5, longitude=127),
-            "transportToNext": {"type": "none", "distance": 0, "minutes": 0, "memo": None},
+                                         category=category),
         })
     return CourseSchema.model_validate({
         "title": "서울 여행", "destinationCountry": "대한민국", "destinationCity": "서울",
@@ -298,7 +297,7 @@ async def test_shared_course_budget_allows_work_and_retry_beyond_former_copy_lim
 
 
 @pytest.mark.asyncio
-async def test_real_sdk_writes_then_independently_reviews_only_verified_evidence(copy_request, copy_course, wire):
+async def test_real_sdk_writes_then_independently_reviews_roles_and_preference_evidence(copy_request, copy_course, wire):
     output = proposed()
     calls, clients = wire(lambda request: copy_response(request, output))
     before = facts(copy_course)
@@ -314,14 +313,16 @@ async def test_real_sdk_writes_then_independently_reviews_only_verified_evidence
         assert "temperature" not in body and body["reasoning_effort"] == "low"
         assert body["max_completion_tokens"] == 16000
     source = json.loads(bodies[0]["messages"][-1]["content"].split("Evidence:\n")[1])
-    assert source[0]["verified_type"] == "museum" and source[0]["verified_address"] == "대한민국 서울"
+    assert [item["planned_type"] for item in source] == ["museum", "park"]
     assert source[0]["compatible_preferences"] == [{"field": "travelPurpose.culturalExperience", "label": "문화 체험", "score": 5}]
     assert source[1]["compatible_preferences"] == []
-    assert source[0]["itinerary_context"] == {"previous_verified_type": None, "next_verified_type": "park"}
-    assert source[1]["itinerary_context"] == {"previous_verified_type": "museum", "next_verified_type": None}
+    assert source[0]["itinerary_context"] == {"previous_planned_type": None, "next_planned_type": "park"}
+    assert source[1]["itinerary_context"] == {"previous_planned_type": "museum", "next_planned_type": None}
+    assert all(set(item) == {"slot", "display_name", "planned_type", "itinerary_context", "compatible_preferences"} for item in source)
     serialized_source = json.dumps(source, ensure_ascii=False)
     assert not any(value in serialized_source for value in ("기존 추천", "기존 방문", "ENFP", "900000", "stayMinutes", "budget"))
-    assert "Proposed copy:" in bodies[1]["messages"][-1]["content"]
+    reviewer_evidence, separator, _ = bodies[1]["messages"][-1]["content"].split("Evidence:\n")[1].partition("\nProposed copy:")
+    assert separator and json.loads(reviewer_evidence) == source
 
 
 @pytest.mark.asyncio
@@ -753,10 +754,9 @@ async def test_failed_batch_does_not_discard_approved_other_batch(copy_request, 
 @pytest.mark.asyncio
 async def test_detailed_grounded_copy_survives_review_without_truncation(copy_request, copy_course, wire):
     stops = copy_course.itinerary.days[0].stops
-    stops[0].place.providerTypes = ['museum', 'art_gallery', 'point_of_interest']
     output = proposed()
     output['stops'][0].update(
-        reason=('한빛박물관은 박물관과 미술관 유형으로 확인되어, 문화 공간을 둘러보는 경험을 여행에 더할 수 있어요. '
+        reason=('한빛박물관은 이 일정에서 문화 공간을 둘러보며 관심 있는 내용을 살펴볼 수 있는 관람 장소로 제안했어요. '
                 '문화 체험에 높은 관심을 보인 취향과 연결하고, 뒤이어 공원을 방문하는 순서에 맞춰 서로 다른 유형의 공간을 접하도록 구성했어요.'),
         memo=('관람을 시작할 때 현장 안내를 살펴보고, 관심이 가는 주제가 있다면 그 부분을 중심으로 둘러보세요. '
               '설명 자료를 만날 경우 눈에 들어오는 내용과 연결해 읽어보면 관람의 초점을 잡는 데 도움이 될 수 있어요. '
@@ -772,8 +772,8 @@ async def test_detailed_grounded_copy_survives_review_without_truncation(copy_re
     assert 140 <= len(stops[0].memo) <= 240
     assert len(calls) == 2
     source = json.loads(json.loads(calls[0].content)['messages'][-1]['content'].split('Evidence:\n')[1])
-    assert source[0]['verified_types'] == ['art_gallery', 'museum', 'point_of_interest']
-    assert source[0]['itinerary_context']['next_verified_type'] == 'park'
+    assert source[0]['planned_type'] == 'museum'
+    assert source[0]['itinerary_context']['next_planned_type'] == 'park'
     review_source = json.loads(calls[1].content)['messages'][-1]['content']
     reviewed_copy = json.loads(review_source.split('Proposed copy:\n')[1])
     assert reviewed_copy['stops'][0]['memo'] == output['stops'][0]['memo']
