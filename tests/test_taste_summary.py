@@ -5,7 +5,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from app.schemas.behavior import BehaviorAnalysisRequest, language_from_header
+from app.schemas.behavior import BehaviorAnalysisRequest
 from app.schemas.taste_summary import TasteSummary, TasteSummaryDraft
 from app.services.taste_summary import (
     InsufficientTasteEvidenceError,
@@ -35,9 +35,9 @@ def mock_summary_model(mocker):
     return mocker.patch("app.services.behavior_service.generate_taste_summary", side_effect=draft_for)
 
 
-def three_interest_context(language="ko"):
+def three_interest_context():
     profile, metadata = repeated_context('cafe', 'museum', 'shopping_mall')
-    return profile, metadata, prepare_summary_context(profile, metadata, language)
+    return profile, metadata, prepare_summary_context(profile, metadata)
 
 
 def test_supported_types_exclude_defaults_deduplicate_and_preserve_scores():
@@ -55,7 +55,7 @@ def test_supported_types_exclude_defaults_deduplicate_and_preserve_scores():
     assert profile.model_dump() == before
     profile.foodPreference.cafeDessert = 4
     profile.travelPurpose.gourmet = 4
-    next_context = prepare_summary_context(profile, metadata, "en")
+    next_context = prepare_summary_context(profile, metadata)
     assert next(item['score'] for item in next_context.types if item['typeCode'] == 'CAFE_DESSERT') == 75
     result = assemble_taste_summary(draft_for(json.dumps(next_context.model_input())), next_context)
     assert result.types[0].lowName == "약함"
@@ -65,7 +65,7 @@ def test_supported_types_exclude_defaults_deduplicate_and_preserve_scores():
 def test_sparse_profile_cannot_generate_summary_or_city_recommendation():
     profile, metadata = adjusted([photo("only-photo")])
     with pytest.raises(InsufficientTasteEvidenceError):
-        prepare_summary_context(profile, metadata, "ko")
+        prepare_summary_context(profile, metadata)
 
 
 @pytest.mark.parametrize('schema', [TasteSummaryDraft, TasteSummary])
@@ -83,10 +83,10 @@ def test_summary_selection_is_stable_and_capped_at_three():
     items = [photo(f"{kind}-{day}", f"2026-07-{day:02d}T10:00:00+09:00", place=kind, types=[kind])
              for kind in ("cafe", "museum", "beach", "shopping_mall") for day in (1, 2, 3)]
     profile, metadata = adjusted(items)
-    context = prepare_summary_context(profile, metadata, "ko")
+    context = prepare_summary_context(profile, metadata)
     assert len(context.types) == 3
     other_profile, other_metadata = adjusted(list(reversed(items)))
-    assert context == prepare_summary_context(other_profile, other_metadata, "ko")
+    assert context == prepare_summary_context(other_profile, other_metadata)
     assert [item["typeCode"] for item in context.types] == ["CAFE_DESSERT", "CULTURE", "BEACH"]
     assert "SHOPPING" in {item["typeCode"] for item in context.recommendation_interests}
     assert "cityCandidates" not in context.model_input()
@@ -103,7 +103,7 @@ def test_unbacked_high_scores_cannot_affect_recommendation_interests():
     profile, metadata, before = three_interest_context()
     profile.travelPurpose.wellness = 5
     profile.activityPreference.adventure = 5
-    after = prepare_summary_context(profile, metadata, "ko")
+    after = prepare_summary_context(profile, metadata)
     assert after == before
 
 
@@ -200,11 +200,6 @@ def test_city_reason_display_budget_applies_to_draft_and_response(schema, length
         assert raised.value.errors()[0]["type"] == "string_too_long"
 
 
-@pytest.mark.parametrize('header', ['ko-KR, en;q=0.5', 'en;q=0.2, ja;q=0.9', '*', 'invalid instruction'])
-def test_legacy_language_header_always_selects_korean(header):
-    assert language_from_header(header) == 'ko'
-
-
 @pytest.mark.parametrize('language', ['en_US', 'zh-Hant-TW', 'ko-KR'])
 def test_legacy_body_language_is_accepted_and_normalized_to_korean(language):
     request = BehaviorAnalysisRequest(userId='550e8400-e29b-41d4-a716-446655440000', language=language, items=[])
@@ -219,7 +214,7 @@ def test_body_language_rejects_prompt_instructions():
 def test_missing_interest_groups_use_neutral_unconfirmed_axes_without_recommendation_evidence():
     profile, metadata = adjusted([photo(str(index), types=['festival']) for index in range(5)])
     profile.foodPreference.cafeDessert = 5  # An unobserved high score cannot promote a placeholder.
-    context = prepare_summary_context(profile, metadata, 'ko')
+    context = prepare_summary_context(profile, metadata)
     assert not context.model_input()['hasSupportedPreferences']
     assert context.recommendation_interests == []
     assert len(context.types) == 3

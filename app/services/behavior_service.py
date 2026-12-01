@@ -123,7 +123,7 @@ async def analyze_behavior_stream(
         deadline = asyncio.get_running_loop().time() + settings.TASTE_ANALYSIS_TIMEOUT_SECONDS
         async with asyncio.timeout_at(deadline):
             taste_profile, metadata = await _analyze_profile(statistics, request.userId)
-            context = prepare_summary_context(taste_profile, metadata, request.language)
+            context = prepare_summary_context(taste_profile, metadata)
         # Never suspend a generator inside a timeout scope: it can cancel the SSE consumer.
         yield {
             "event": "progress",
