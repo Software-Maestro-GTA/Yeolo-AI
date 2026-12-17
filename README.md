@@ -32,6 +32,12 @@ Google Maps에는 Text Search의 `places.id`만 요청합니다. 코스에는 �
 
 날짜별 후보 생성에서 숙박일의 숙소와 항공 여행의 도착·출발 공항을 함께 제안합니다. 숙소는 여러 날에 재사용할 수 있고 도착·출발 공항은 서로 다를 수 있습니다. 확인된 장소 ID를 첫날 시작, 마지막 날 끝 또는 숙박일 마지막에 반영합니다. 같은 날짜별 후보 호출에서 편도 이동비와 1박 숙박비도 각각 추정합니다. 확보한 추정액은 총액에 한 번씩 포함하며, 추정하지 못한 항목은 진행 메시지에서 안내합니다.
 
+## CI와 배포
+
+[Validate](.github/workflows/validate.yml)는 PR을 열거나 업데이트할 때, `dev` 또는 `main`에 푸시할 때 실행됩니다. GitHub Actions에서 수동으로 검증할 수도 있습니다.
+
+개발과 테스트는 로컬에서 진행하며 별도 dev 서버는 운영하지 않습니다. Oracle Cloud에 prod 서버를 구축할 때까지 서버 배포는 중단합니다. [기존 AWS prod 설정](.github/disabled/aws-prod.yml.disabled)은 참고용으로만 보관하며 GitHub Actions에서 실행되지 않습니다.
+
 ## CloudWatch 요청 로그
 
 애플리케이션은 표준 출력으로 한 줄짜리 JSON 로그를 기록합니다. EKS에서는
