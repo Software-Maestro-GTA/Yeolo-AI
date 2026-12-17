@@ -142,13 +142,12 @@ async def test_behavior_analysis_success(mocker, mock_env, valid_request_payload
         assert record.request_id == response.headers['x-request-id']
 
 @pytest.mark.asyncio
-async def test_behavior_analysis_invalid_format(mock_env):
-    # 잘못된 UUID 형식 테스트
-    invalid_payload = {
-        "userId": "invalid-uuid-format",
-        "items": []
-    }
-    
+@pytest.mark.parametrize("invalid_payload", [
+    {"userId": "invalid-uuid-format", "items": []},
+    {"userId": "550e8400-e29b-41d4-a716-446655440000", "items": [{"sourceImageId": "photo"}]},
+], ids=["invalid-user-id", "missing-location-and-time"])
+async def test_behavior_analysis_invalid_format(mock_env: None, invalid_payload: dict) -> None:
+    """The BE must distinguish malformed input from an insufficient valid sample."""
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         headers = {"X-Internal-Api-Key": TEST_API_KEY}
@@ -158,6 +157,11 @@ async def test_behavior_analysis_invalid_format(mock_env):
             headers=headers
         )
         assert response.status_code == 400
+        assert response.json() == {
+            "status": 400,
+            "message": "전처리 메타데이터 형식이 올바르지 않습니다.",
+            "data": None,
+        }
 
 @pytest.mark.asyncio
 async def test_behavior_analysis_unauthorized(valid_request_payload):

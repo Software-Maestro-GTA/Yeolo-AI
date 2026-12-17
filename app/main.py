@@ -25,7 +25,8 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     if "/courses" in request.url.path:
         message = "코스 생성 조건이 올바르지 않습니다."
     elif "/taste-profile" in request.url.path:
-        message = "분석 가능한 전처리 메타데이터가 부족합니다."
+        # 유효 사진 부족은 요청 형식 검증을 통과한 뒤 취향 분석 라우터에서 판정한다.
+        message = "전처리 메타데이터 형식이 올바르지 않습니다."
     else:
         message = "전처리 메타데이터 부족/형식 오류"
 
