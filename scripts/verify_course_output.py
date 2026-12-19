@@ -139,7 +139,7 @@ async def run_live(request: dict, output: Path) -> dict:
         os.environ['COURSE_HISTORY_PATH'] = str(Path(temp) / 'history.sqlite3')
         from app.core.config import settings
         from app.services.course_service import generate_course_service
-        result['model'] = settings.GEMINI_MODEL_NAME
+        result['model'] = settings.COURSE_GEMINI_MODEL_NAME
         # Callback context is inherited by the producer task without patching production code.
         with collect_runs() as collector, tracing_v2_enabled(project_name=os.getenv('LANGSMITH_PROJECT'), client=client, tags=['course-output-verification']):
             try:

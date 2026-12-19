@@ -2,14 +2,21 @@
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 
 from app.agent import course_area_plan
 from app.agent.course_area_plan import DayAreaPlan, plan_course_areas
-from app.agent.tools.verified_maps import Destination
+from app.agent.course_graph import build_course_graph
+from app.agent.tools.verified_maps import (
+    Destination,
+    InternalPlaceSchema,
+    VerifiedPlace,
+)
 from app.core.config import settings
 from app.schemas.course import CourseRequestSchema
+from app.services.course_history import CourseHistory, history_key
 from tests.test_gemini_parameters import completion
 from tests.test_gemini_parameters import offline_wire as _offline_wire
 
@@ -106,6 +113,58 @@ async def test_every_destination_uses_one_bounded_structured_request_or_falls_ba
     assert context['total_days'] == 2
     assert context['recent_areas'] == ['요크 / 클리프턴']
     assert len(clients) == 2 and all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
+async def test_only_initial_planning_receives_recent_neighborhoods_and_no_request_receives_ids(
+    planning_request, destination, offline_wire, mocker, tmp_path,
+):
+    """Inspect the serialized Gemini requests for a plan, a draft and a dinner repair."""
+    planning_request.tripCondition.totalDays = 1
+    history = CourseHistory(tmp_path / 'history.sqlite3')
+    old = ['요크 / 과거동네2', '요크 / 과거동네4', '요크 / 과거동네5', '요크 / 과거동네6']
+    new = ['요크 / 과거동네3', '요크 / 과거동네2', '요크 / 과거동네1']
+    for index, areas in enumerate((old, new)):
+        ids = {f'historical-place-{index}'}
+        await history.record_if_novel(history_key(planning_request), ids, metadata={
+            'areas': areas, 'attraction_ids': list(ids),
+        })
+
+    visits = [
+        {'name': '미술관', 'category': 'CULTURE'}, {'name': '공원', 'category': 'NATURE'},
+        {'name': '전망대', 'category': 'SPOT'}, {'name': '점심식당', 'category': 'FOOD', 'meal': 'lunch'},
+    ]
+    dinner = {'name': '저녁식당', 'category': 'FOOD', 'meal': 'dinner'}
+    responses = iter([
+        {'scope': 'city', 'days': [{'base_city': '요크', 'neighborhood': '새동네'}]},
+        {'title': '요크', 'days': [{'candidates': visits}]},
+        {'title': '요크', 'days': [{'candidates': [dinner]}]},
+    ])
+    bodies = []
+
+    def respond(request):
+        bodies.append(json.loads(request.content))
+        return completion(next(responses))
+
+    offline_wire(respond)
+    provider = mocker.Mock()
+    provider.resolve_destination = AsyncMock(return_value=destination)
+    names = {item['name']: f'new-{index}' for index, item in enumerate([*visits, dinner])}
+    provider.search = AsyncMock(side_effect=lambda candidate, _: VerifiedPlace(InternalPlaceSchema(
+        placeId=names[candidate.name], placeName=candidate.name, category=candidate.category,
+    )))
+    mocker.patch('app.agent.course_nodes.write_place_copy', side_effect=lambda request, course, **kw: course)
+    result = await build_course_graph(provider, history).ainvoke({'request': planning_request})
+
+    assert len(result['course'].itinerary.days[0].stops) == 5
+    plan, draft, repair = bodies
+    assert 'historical-place-' not in json.dumps(bodies)
+    assert json.loads(plan['messages'][-1]['content'])['recent_areas'] == [*new, old[1], old[2]]
+    for body in (draft, repair):
+        payload = json.dumps(body, ensure_ascii=False)
+        assert '과거동네' not in payload and '최근 장소 ID' not in payload
+        assert '요크 / 새동네' in payload
+    assert '저녁 식당 1곳 부족' in repair['messages'][-1]['content']
 
 
 @pytest.mark.asyncio

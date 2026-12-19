@@ -4,46 +4,51 @@ These schemas do not change the public course API."""
 
 from typing import Annotated, Literal, Self, TypedDict
 
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    OnErrorOmit,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from app.agent.course_area_plan import DayAreaPlan
 from app.agent.tools.verified_maps import (
     Destination,
     VerifiedPlace,
+    meal_category_supported,
 )
 from app.schemas.course import (
     CourseRequestSchema,
     CourseSchema,
 )
 from app.schemas.course_anchors import AnchorCandidates
+from app.schemas.course_candidates import NamedPlaceCandidate
 from app.services.course_anchor_selection import ResolvedCourseAnchors
 from app.services.course_candidate_batches import ScopedCandidateQueryKey
 from app.services.course_display_diagnostics import DisplayStageResult
-from app.services.course_diversity import (
-    Experience,
-)
+from app.services.place_categories import CandidateCategory
 
 
 class CourseGenerationError(ValueError):
     """Insufficient matched visits remain after the bounded recovery attempts."""
 
 
-class Candidate(BaseModel):
+class Candidate(NamedPlaceCandidate):
     """Internal proposal; contains no invented map facts or arrival times."""
 
-    name: str = Field(min_length=1, max_length=160)
-    english_name: str = Field(default="", max_length=160)
-    display_name: str = Field(default="", description="Korean name or Hangul transliteration for display")
-    category: str = "attraction"
+    category: CandidateCategory = Field(description="Itinerary category for an ordinary visit")
     stay_minutes: int = Field(default=60, ge=15, le=240)
     cost: int = Field(default=0, ge=0)
-    budget_tier: Literal["economy", "standard", "comfortable", "premium"] = Field(
-        default="standard",
-        description="Destination-relative spending level for the proposed use, independent of request budget; not a verified rating",
-    )
     meal: Literal["none", "breakfast", "lunch", "dinner"] = "none"
-    planned_area: str = Field(default="", max_length=100)
-    experiences: list[Experience] = Field(default_factory=list, max_length=5)
+
+    @model_validator(mode="after")
+    def _check_meal_role(self) -> Self:
+        """Reject impossible meal assignments before scheduling any lookups."""
+        if not meal_category_supported(self.category, self.meal):
+            raise ValueError("Category does not support the requested meal")
+        return self
 
 
 _MAX_EXACT_JSON_INTEGER = 2**53 - 1
@@ -99,7 +104,8 @@ class DayTravelEstimate(BaseModel):
 class DraftDay(BaseModel):
     """Carry a day's visits, optional anchors, and travel estimates."""
 
-    candidates: list[Candidate] = Field(min_length=1, max_length=10)
+    # Even an empty cleaned list can carry valid anchors and costs into the refill.
+    candidates: list[OnErrorOmit[Candidate]] = Field(max_length=10)
     anchor_candidates: AnchorCandidates = Field(default_factory=AnchorCandidates)
     travel_estimate: DayTravelEstimate = Field(default_factory=DayTravelEstimate)
 
@@ -132,7 +138,6 @@ class CourseState(TypedDict, total=False):
     selected_by_day: dict[int, list[Visit]]
     completed_days: set[int]
     place_cache: dict[ScopedCandidateQueryKey, VerifiedPlace | None]
-    recent: list[set[str]]
     recent_profiles: list[dict]
     anchor_candidates: dict[int, AnchorCandidates]
     anchor_selection: ResolvedCourseAnchors

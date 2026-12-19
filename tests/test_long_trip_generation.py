@@ -24,9 +24,9 @@ def trip_request():
 
 def daily_draft(index):
     return CourseDraft(title='검증할 여행 후보', reason='문화와 휴식', days=[DraftDay(candidates=[
-        Candidate(name=f'{index}-미술관'), Candidate(name=f'{index}-공원'),
-        Candidate(name=f'{index}-역사관'), Candidate(name=f'{index}-점심', meal='lunch', category='restaurant'),
-        Candidate(name=f'{index}-저녁', meal='dinner', category='restaurant'),
+        Candidate(name=f'{index}-미술관', category='CULTURE'), Candidate(name=f'{index}-공원', category='NATURE'),
+        Candidate(name=f'{index}-역사관', category='CULTURE'), Candidate(name=f'{index}-점심', meal='lunch', category='FOOD'),
+        Candidate(name=f'{index}-저녁', meal='dinner', category='FOOD'),
     ])])
 
 
@@ -39,10 +39,9 @@ async def test_long_draft_splits_days_with_bounded_parallelism_and_preserves_ord
     active = peak = 0
     completed, seeds = [], []
 
-    async def generate(request, recent_ids, feedback='', *, day_index, seed, **kwargs):
+    async def generate(request, *, feedback='', day_index, seed, **kwargs):
         nonlocal active, peak
         assert request.tripCondition.totalDays == total_days
-        assert recent_ids == ['places/recent']
         seeds.append(seed)
         active += 1
         peak = max(peak, active)
@@ -55,7 +54,7 @@ async def test_long_draft_splits_days_with_bounded_parallelism_and_preserves_ord
 
     boundary = mocker.patch('app.agent.course_drafting._draft_day_candidates', side_effect=generate)
     mocker.patch('app.agent.course_drafting.ChatOpenAI', side_effect=AssertionError('Only the daily boundary may call the model'))
-    result = await draft_candidates(trip_request, ['places/recent'])
+    result = await draft_candidates(trip_request)
     assert boundary.call_count == total_days
     assert 2 <= peak <= 6
     assert active == 0 and len(set(seeds)) == 1
@@ -71,7 +70,7 @@ async def test_one_day_504_retries_only_that_day_and_keeps_successful_results(mo
     from app.agent.course_drafting import draft_candidates
 
     calls = Counter()
-    async def generate(request, recent_ids, feedback='', *, day_index, **kwargs):
+    async def generate(request, *, feedback='', day_index, **kwargs):
         calls[day_index] += 1
         if day_index == 2 and calls[day_index] == 1:
             raise APIStatusError('Deadline exceeded', response=httpx.Response(504, request=httpx.Request('POST', 'https://gateway.abto.app/v1/chat/completions')), body=None)
@@ -79,7 +78,7 @@ async def test_one_day_504_retries_only_that_day_and_keeps_successful_results(mo
         return daily_draft(day_index)
     mocker.patch('app.agent.course_drafting._draft_day_candidates', side_effect=generate)
     mocker.patch('app.agent.course_drafting.ChatOpenAI', side_effect=AssertionError('Only the daily boundary may call the model'))
-    result = await draft_candidates(trip_request, [])
+    result = await draft_candidates(trip_request)
     assert calls == Counter({0: 1, 1: 1, 2: 2, 3: 1, 4: 1})
     assert len(result.days) == 5
 
@@ -90,7 +89,7 @@ async def test_partial_repair_does_not_request_already_verified_days(mocker, tri
 
     existing = {index: daily_draft(index).days[0] for index in (0, 1, 3, 4)}
     boundary = mocker.patch('app.agent.course_drafting._draft_day_candidates', new_callable=AsyncMock, return_value=daily_draft(2))
-    result = await draft_candidates(trip_request, [], pending_days=[2], existing_days=existing)
+    result = await draft_candidates(trip_request, pending_days=[2], existing_days=existing)
     boundary.assert_awaited_once()
     assert boundary.call_args.kwargs['day_index'] == 2
     assert [day.candidates[0].name for day in result.days] == [f'{index}-미술관' for index in range(5)]
@@ -102,7 +101,7 @@ async def test_draft_cancellation_joins_all_started_daily_calls(mocker, trip_req
 
     entered, closed = set(), set()
     started = asyncio.Event()
-    async def generate(request, recent_ids, feedback='', *, day_index, **kwargs):
+    async def generate(request, *, feedback='', day_index, **kwargs):
         entered.add(day_index)
         started.set()
         try:
@@ -111,7 +110,7 @@ async def test_draft_cancellation_joins_all_started_daily_calls(mocker, trip_req
             closed.add(day_index)
     mocker.patch('app.agent.course_drafting._draft_day_candidates', side_effect=generate)
     mocker.patch('app.agent.course_drafting.ChatOpenAI', side_effect=AssertionError('Only the daily boundary may call the model'))
-    task = asyncio.create_task(draft_candidates(trip_request, []))
+    task = asyncio.create_task(draft_candidates(trip_request))
     try:
         await asyncio.wait_for(started.wait(), .5)
         task.cancel()
@@ -135,11 +134,11 @@ async def test_daily_model_prompt_has_exact_assignment_and_whole_trip_context(mo
         return daily_draft(3)
     model = mocker.patch('app.agent.course_drafting.ChatOpenAI')
     model.return_value.with_structured_output.return_value = RunnableLambda(respond)
-    result = await course_drafting._draft_day_candidates(trip_request, ['places/avoid'], '다른 날과 장소를 겹치지 마세요', day_index=3, seed='shared-trip-seed')
+    result = await course_drafting._draft_day_candidates(trip_request, feedback='다른 날과 장소를 겹치지 마세요', day_index=3, seed='shared-trip-seed')
     assert len(result.days) == 1 and len(captured) == 1
     prompt = captured[0]
     assert '2026-10-20' in prompt and '2026-10-17' in prompt
-    assert '도쿄' in prompt and 'places/avoid' in prompt and 'shared-trip-seed' in prompt
+    assert '도쿄' in prompt and '다른 날과 장소를 겹치지 마세요' in prompt and 'shared-trip-seed' in prompt
     assert 'totalDays' in prompt and '5' in prompt
     assert model.call_args.kwargs['max_retries'] == 0
     assert model.call_args.kwargs['reasoning_effort'] == 'low'
@@ -180,7 +179,7 @@ def graph_with_days(mocker, tmp_path, trip_request, *, aliases=False, alternativ
             identifier = f'places/{slot}' if index < 2 else f'places/alternate-{slot}'
             if aliases and index == 1:
                 identifier = identifier.removeprefix('places/')
-            places[candidate.name] = VerifiedPlace(PlaceSchema(placeId=identifier, placeName=candidate.name, category='restaurant' if candidate.meal != 'none' else 'museum'))
+            places[candidate.name] = VerifiedPlace(PlaceSchema(placeId=identifier, placeName=candidate.name, category=candidate.category))
     if alternatives:
         second = DraftDay(candidates=second.candidates + extra.candidates)
     proposals = CourseDraft(title='도쿄', days=[first, second])
@@ -242,7 +241,7 @@ async def test_distinct_days_keep_calendar_order_when_id_search_finishes_out_of_
         index = int(candidate.name[0])
         await asyncio.sleep(.003 if index == 0 else 0)
         completed.append(index)
-        category = 'restaurant' if candidate.meal != 'none' else 'museum'
+        category = candidate.category
         return VerifiedPlace(PlaceSchema(placeId=ids[candidate.name], placeName=candidate.name, category=category))
 
     provider.search = AsyncMock(side_effect=search)
@@ -263,7 +262,7 @@ async def test_distinct_days_keep_calendar_order_when_id_search_finishes_out_of_
 async def test_daily_metadata_cannot_replace_whole_trip_title_after_repair(mocker, trip_request):
     from app.agent.course_drafting import draft_candidates
 
-    async def generate(request, recent_ids, feedback='', *, day_index, **kwargs):
+    async def generate(request, *, feedback='', day_index, **kwargs):
         draft = daily_draft(day_index)
         draft.title = f'미확인 권역 {day_index}의 숨겨진 명소'
         draft = type(draft).model_validate({**draft.model_dump(), 'reason': f'{day_index}일차의 모델 추측에 기반한 설명'})
@@ -271,9 +270,9 @@ async def test_daily_metadata_cannot_replace_whole_trip_title_after_repair(mocke
         return draft
 
     mocker.patch('app.agent.course_drafting._draft_day_candidates', side_effect=generate)
-    original = await draft_candidates(trip_request, [])
+    original = await draft_candidates(trip_request)
     existing = {index: day for index, day in enumerate(original.days) if index != 3}
-    repaired = await draft_candidates(trip_request, [], pending_days=[3], existing_days=existing)
+    repaired = await draft_candidates(trip_request, pending_days=[3], existing_days=existing)
     assert original.title == repaired.title
     assert trip_request.tripCondition.destinationCity in repaired.title
     assert str(trip_request.tripCondition.totalDays) in repaired.title

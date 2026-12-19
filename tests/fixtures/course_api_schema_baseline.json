@@ -621,7 +621,7 @@
             "type": "string"
           },
           "placeName": {
-            "description": "일정에 표시할 장소명",
+            "description": "일정에 표시할 장소명. 후보의 display_name을 사용하고, 유효한 표시명이 없으면 검색명인 name을 사용합니다.",
             "title": "Placename",
             "type": "string"
           },

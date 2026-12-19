@@ -50,6 +50,10 @@ def _candidate_response_schema() -> dict[str, Any]:
     schema = CourseDraft.model_json_schema()
 
     def simplify(node: dict[str, Any]) -> None:
+        # Always ask for a label. Local parsing tolerates omissions to preserve
+        # a searchable venue when the provider cannot supply its display name.
+        if "display_name" in node.get("properties", {}) and "display_name" not in node.get("required", ()):
+            node.setdefault("required", []).append("display_name")
         for keyword in _LOCAL_SCHEMA_KEYWORDS:
             node.pop(keyword, None)
         for members in ('properties', '$defs'):
@@ -66,9 +70,8 @@ def _candidate_response_schema() -> dict[str, Any]:
 
 async def _draft_day_candidates(
     request: CourseRequestSchema,
-    recent_ids: list[str],
-    feedback: str = "",
     *,
+    feedback: str = "",
     day_index: int,
     seed: str,
     deadline: float | None = None,
@@ -167,7 +170,6 @@ async def _draft_day_candidates(
                         if request.tasteProfile
                         else "미제공",
                         "trip_condition": request.tripCondition.model_dump_json(),
-                        "recent_ids": ",".join(recent_ids[:120]),
                         "feedback": context,
                         "seed": seed,
                     }
@@ -207,9 +209,8 @@ def _retain_transport(
 
 async def draft_candidates(
     request: CourseRequestSchema,
-    recent_ids: list[str],
-    feedback: str = "",
     *,
+    feedback: str = "",
     pending_days: list[int] | None = None,
     existing_days: dict[int, DraftDay] | None = None,
     deadline: float | None = None,
@@ -227,8 +228,7 @@ async def draft_candidates(
 
     Args:
         request: Travel conditions and user preferences.
-        recent_ids: Previously selected venues to avoid where possible.
-        feedback: Validation feedback for the candidate model.
+        feedback: Budget guidance and selected places for this trip.
         pending_days: Zero-based dates still requiring candidate proposals.
         existing_days: Successful proposals retained from previous calls.
         deadline: Shared absolute event-loop deadline, when supplied.
@@ -300,8 +300,7 @@ async def draft_candidates(
                 try:
                     result = await _draft_day_candidates(
                         request,
-                        recent_ids,
-                        "\n".join(filter(None, (feedback, (day_feedback or {}).get(index)))),
+                        feedback="\n".join(filter(None, (feedback, (day_feedback or {}).get(index)))),
                         day_index=index,
                         seed=seed,
                         deadline=deadline,
@@ -331,13 +330,8 @@ async def draft_candidates(
                         if departure_allowed and (departure is None or departure.mode == "air") else [],
                         lodgings=(retained.lodgings or proposed.lodgings) if lodging_required else [],
                     )
-                    area = area_plan[index]
-                    candidates = (
-                        [candidate.model_copy(update={"planned_area": area.label[:100]}) for candidate in day.candidates]
-                        if area.neighborhood else day.candidates
-                    )
                     days[index] = day.model_copy(update={
-                        "anchor_candidates": anchors, "candidates": candidates, "travel_estimate": travel_estimate,
+                        "anchor_candidates": anchors, "travel_estimate": travel_estimate,
                     })
                     errors.pop(index, None)
                     return
@@ -354,6 +348,9 @@ async def draft_candidates(
                     if not _recoverable_draft(error):
                         raise
                     errors[index] = error
+                    # Invalid model output needs slot feedback from the next graph round.
+                    if isinstance(error, (ValidationError, OutputParserException)):
+                        return
                     if attempt or (
                         deadline is not None
                         and deadline - asyncio.get_running_loop().time()

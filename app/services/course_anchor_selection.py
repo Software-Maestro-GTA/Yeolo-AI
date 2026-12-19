@@ -5,7 +5,7 @@ import logging
 import re
 import unicodedata
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 from app.agent.tools.verified_maps import (
     Destination,
@@ -18,7 +18,6 @@ from app.schemas.course_anchors import (
     AnchorCandidates,
     NamedLodgingCandidate,
 )
-from app.services.display_language import is_korean_text
 from app.services.place_categories import map_actual_place_category
 
 logger = logging.getLogger(__name__)
@@ -73,7 +72,7 @@ async def resolve_course_anchors(
     if expires <= loop.time():
         return ResolvedCourseAnchors()
 
-    lookups: dict[tuple[Destination, str, str, str], asyncio.Task[VerifiedPlace | None]] = {}
+    lookups: dict[tuple[Destination, str, str], asyncio.Task[VerifiedPlace | None]] = {}
 
     async def search(candidate: AnchorCandidate, scope: Destination) -> VerifiedPlace | None:
         # The shared result contains the search label. Each slot applies its
@@ -105,7 +104,6 @@ async def resolve_course_anchors(
                 scope,
                 candidate.iata_code if isinstance(candidate, AirportCandidate) else '',
                 _clean_name(candidate.name).casefold(),
-                _clean_name(candidate.english_name).casefold(),
             )
             task = lookups.get(key)
             if task is None:
@@ -113,10 +111,7 @@ async def resolve_course_anchors(
                 lookups[key] = task
             venue = await task
             if venue is not None:
-                label = _clean_name(candidate.display_name)
-                if len(label) <= 160 and is_korean_text(label) and label != venue.place.placeName:
-                    return replace(venue, place=venue.place.model_copy(update={'placeName': label}))
-                return venue
+                return venue.for_candidate(candidate)
         return None
 
     last_day = request.tripCondition.totalDays - 1

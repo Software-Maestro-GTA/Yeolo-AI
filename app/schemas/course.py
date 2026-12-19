@@ -72,7 +72,7 @@ class PlaceSchema(BaseModel):
         ..., validation_alias=AliasChoices("placeId", "googlePlaceId"),
         description="검색으로 확보한 Google Maps Place ID",
     )
-    placeName: str = Field(..., description="일정에 표시할 장소명")
+    placeName: str = Field(..., description="일정에 표시할 장소명. 후보의 display_name을 사용하고, 유효한 표시명이 없으면 검색명인 name을 사용합니다.")
     category: PlaceCategoryCode = Field(
         ...,
         description="앱 장소 분류: FOOD(맛집·미식), CAFE(카페·디저트), SPOT(스팟·명소), CULTURE(문화·전시), NATURE(자연·산책), ACTIVITY(액티비티·체험), NIGHTLIFE(야경·나이트), LODGING(숙소), AIRPORT(공항)",

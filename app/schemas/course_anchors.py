@@ -15,26 +15,14 @@ from pydantic import (
     model_validator,
 )
 
-
-class _NamedAnchorCandidate(BaseModel):
-    """A searchable name without prices, coordinates or availability."""
-
-    name: str = Field(min_length=1, max_length=160, strict=True)
-    english_name: str = Field(default="", max_length=160, strict=True)
-    display_name: str = Field(default="", description="Korean name or Hangul transliteration for display")
-
-    @field_validator("name", "english_name", mode="before")
-    @classmethod
-    def strip_names(cls, value: Any) -> Any:
-        """Reject blank primary names after trimming model whitespace."""
-        return value.strip() if isinstance(value, str) else value
+from app.schemas.course_candidates import NamedPlaceCandidate
 
 
-class NamedLodgingCandidate(_NamedAnchorCandidate):
+class NamedLodgingCandidate(NamedPlaceCandidate):
     """A property name to verify independently of room availability or prices."""
 
 
-class AirportCandidate(_NamedAnchorCandidate):
+class AirportCandidate(NamedPlaceCandidate):
     """An airport proposal whose IATA/name agreement still requires verification."""
 
     iata_code: str = Field(pattern=r"^[A-Z]{3}$", strict=True)
@@ -71,12 +59,12 @@ class AnchorCandidates(BaseModel):
 
     @field_validator("arrival_airports", "departure_airports", "lodgings", mode="before")
     @classmethod
-    def valid_entries(cls, value: Any, info: ValidationInfo) -> list[_NamedAnchorCandidate]:
+    def valid_entries(cls, value: Any, info: ValidationInfo) -> list[NamedPlaceCandidate]:
         """Keep at most two validated candidates without losing valid siblings."""
         if not isinstance(value, list):
             return []
         schema = NamedLodgingCandidate if info.field_name == "lodgings" else AirportCandidate
-        candidates: list[_NamedAnchorCandidate] = []
+        candidates: list[NamedPlaceCandidate] = []
         seen: set[str] = set()
         for item in value:
             try:

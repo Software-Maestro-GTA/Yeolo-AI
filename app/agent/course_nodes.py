@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from langgraph.config import get_stream_writer
 
-from app.agent.course_area_plan import plan_course_areas
+from app.agent.course_area_plan import MAX_RECENT_AREAS, plan_course_areas
 from app.agent.course_drafting import (
     MIN_DAILY_DRAFT_BUDGET_SECONDS,
     _recoverable_draft,
@@ -38,11 +38,9 @@ from app.agent.tools.verified_maps import (
     MapsProviderError,
     VerifiedMapsProvider,
     VerifiedPlace,
-    meal_category_supported,
 )
 from app.core.config import settings
 from app.schemas.course import (
-    CourseRequestSchema,
     CourseSchema,
     DayItinerarySchema,
     ItinerarySchema,
@@ -70,15 +68,15 @@ from app.services.course_place_copy import write_place_copy
 from app.services.course_planning import (
     _canonical_id,
     _choose_disjoint_plans,
-    _core_visit,
     _diversity_rank,
     _pace_limit,
+    _required_role,
     _selection_metadata,
 )
 from app.services.course_tags import verified_course_tags
 
 logger = logging.getLogger(__name__)
-MAX_DRAFT_ROUNDS = 5
+MAX_DRAFT_ROUNDS = 3
 MAX_DAY_OPTIONS = 12
 FINALIZATION_RESERVE_SECONDS = 2.0
 REQUIRED_ROLES = {"none": 3, "lunch": 1, "dinner": 1}
@@ -170,23 +168,22 @@ def _visit_id(visit: Visit) -> str:
 
 
 def _day_destination(state: CourseState, index: int) -> Destination:
-    """Use the planned city for a regional trip and the original scope otherwise."""
+    """Scope ordinary venues to the planned neighborhood without narrowing anchors."""
     scopes = state.get("day_search_destinations")
-    return scopes[index] if scopes else state["destination"]
+    destination = scopes[index] if scopes else state["destination"]
+    plan = state.get("area_plan")
+    if plan and plan[index].neighborhood:
+        return replace(destination, neighborhood=plan[index].neighborhood)
+    return destination
 
 
 def _scoped_query_key(candidate: Candidate, destination: Destination) -> ScopedCandidateQueryKey:
-    """Keep identical venue names in different cities independent."""
-    return destination.city_name.casefold(), candidate_query_key(candidate)
+    """Keep identical venue names in different neighborhoods independent."""
+    return destination.city_name.casefold(), destination.neighborhood.casefold(), candidate_query_key(candidate)
 
 
 def _role(visit: Visit) -> str | None:
-    meal = visit[0].meal
-    if meal in ("lunch", "dinner") and meal_category_supported(
-        visit[1].place.category, meal
-    ):
-        return meal
-    return "none" if _core_visit(visit) else None
+    return _required_role(*visit)
 
 
 def _missing_roles(visits: list[Visit]) -> dict[str, int]:
@@ -287,13 +284,12 @@ class CourseGraphNodes:
         )
         try:
             async with asyncio.timeout(1.0):
-                recent, profiles = await self._read_history(request)
+                profiles = await self.history.recent_profiles(history_key(request))
         except OSError, sqlite3.Error, TimeoutError:
             logger.warning("Course history read unavailable")
-            recent, profiles = [], []
+            profiles = []
         return {
             "destination": destination,
-            "recent": recent,
             "recent_profiles": profiles,
             "drafts": {},
             "selected_by_day": {},
@@ -336,12 +332,15 @@ class CourseGraphNodes:
             deadline -= FINALIZATION_RESERVE_SECONDS
         kwargs = {}
         if state["attempt"]:
+            used_ids = {_visit_id(visit) for visits in selected.values() for visit in visits}
             kwargs["day_feedback"] = {
                 index: self._missing_day_feedback(
                     selected.get(index, []),
                     state["drafts"].get(index, []),
                     state["place_cache"],
                     _day_destination(state, index),
+                    used_ids,
+                    final_round=state["attempt"] == MAX_DRAFT_ROUNDS - 1,
                 )
                 for index in pending
             }
@@ -355,8 +354,9 @@ class CourseGraphNodes:
             if index in travel_estimates:
                 day.travel_estimate = travel_estimates[index]
             existing[index] = day
-        previous = {candidate.name for day in selected.values() for candidate, _ in day}
-        feedback = self._history_feedback(state)
+        # Completed days are already included in draft_candidates via existing_days.
+        previous = {candidate.name for index in pending for candidate, _ in selected.get(index, [])}
+        feedback = budget_guidance(request, _estimated_travel_cost(state))
         if previous:
             feedback += (
                 "\n이미 선택한 장소는 다른 슬롯으로 다시 제안하지 마세요: "
@@ -368,8 +368,7 @@ class CourseGraphNodes:
         try:
             result = await draft_candidates(
                 request,
-                sorted(set().union(*state["recent"])),
-                feedback,
+                feedback=feedback,
                 pending_days=pending,
                 existing_days=existing,
                 deadline=deadline,
@@ -401,14 +400,15 @@ class CourseGraphNodes:
             retry_slots = _missing_roles(selected.get(index, []))
             for candidate in drafts.get(index, []):
                 key = _scoped_query_key(candidate, scope)
+                role = _required_role(candidate)
                 if (
-                    retry_slots.get(candidate.meal, 0)
+                    role is not None and retry_slots.get(role, 0)
                     and key not in state["place_cache"]
                     and key not in proposals
                 ):
                     # A transient lookup can still fill this slot alongside new alternatives.
                     proposals[key] = candidate
-                    retry_slots[candidate.meal] -= 1
+                    retry_slots[role] -= 1
             drafts[index] = list(proposals.values())
         return {
             "drafts": drafts,
@@ -423,24 +423,39 @@ class CourseGraphNodes:
         draft: list[Candidate],
         cache: dict[ScopedCandidateQueryKey, VerifiedPlace | None],
         destination: Destination,
+        used_ids: set[str],
+        *,
+        final_round: bool,
     ) -> str:
+        """Ask for fresh alternatives and explicitly exclude failed search labels."""
         deficits = _missing_roles(selected)
         missing = ", ".join(
-            f"{ROLE_LABELS[role]} {count}개" for role, count in deficits.items()
+            f"{ROLE_LABELS[role]} {count}곳 부족 → 후보 {count + (1 if role == 'none' else 2)}곳"
+            for role, count in deficits.items()
         )
-        kept = ", ".join(candidate.name for candidate, _ in selected)
-        rejected = ", ".join(
-            candidate.name
-            for candidate in draft
-            if candidate.meal in deficits
-            and (key := _scoped_query_key(candidate, destination)) in cache
-            and cache[key] is None
-        )
-        return (
-            f"부족한 슬롯: {missing}. 기존 선택: {kept or '없음'}. "
-            + (f"이전 검색에서 제외된 후보: {rejected}. " if rejected else "")
-            + "기존 선택은 유지합니다. 누락된 역할의 새 대안만 두 개 이상 제안하세요."
-        )
+        notes = [f"보충 요청: {missing}. 이 역할의 새 후보만 반환하세요."]
+        rejected, duplicates = [], []
+        kept = {_scoped_query_key(candidate, destination) for candidate, _ in selected}
+        for candidate in draft:
+            if _required_role(candidate) not in deficits:
+                continue
+            key = _scoped_query_key(candidate, destination)
+            if key in kept or key not in cache:
+                continue
+            place = cache[key]
+            if place is None:
+                rejected.append(" / ".join(dict.fromkeys(filter(None, (candidate.name, candidate.display_name)))))
+            elif _canonical_id(place.place.placeId) in used_ids:
+                duplicates.append(candidate.name)
+        if rejected:
+            notes.append(f"지도 검색에 실패한 장소 목록(재제안 금지): {', '.join(rejected)}. "
+                         "위 장소를 번역하거나 띄어쓰기·지점명만 바꿔 다시 제안하지 마세요. "
+                         "반환 전에 두 이름을 모두 대조해 겹치는 후보를 다른 업체로 교체하세요.")
+        if duplicates:
+            notes.append(f"이미 선택된 장소와 ID가 같으니 다른 장소를 고르세요: {', '.join(duplicates)}.")
+        if final_round:
+            notes.append("마지막 보충은 같은 거점 도시에서 기존 동선과 가까운 인접 동네까지 허용합니다.")
+        return " ".join(notes)
 
     async def verify_places(self, state: CourseState) -> dict:
         """Resolve only unfinished slots and preserve each committed date."""
@@ -470,7 +485,7 @@ class CourseGraphNodes:
                 candidate
                 for candidate in draft
                 if _scoped_query_key(candidate, scope) not in previous
-                and (not retained or candidate.meal in missing)
+                and (state["attempt"] == 1 or _required_role(candidate) in missing)
             ]
             # A model outage must not prevent retries of a previously drafted
             # slot whose earlier Text Search ended with a transient failure.
@@ -518,7 +533,9 @@ class CourseGraphNodes:
             for index, proposals in candidates.items()
         }
         recent = {
-            _canonical_id(identifier) for item in state["recent"] for identifier in item
+            _canonical_id(identifier)
+            for profile in state["recent_profiles"]
+            for identifier in profile["place_ids"]
         }
         allowance = daily_place_budget(request, _estimated_travel_cost(state))
         options = {
@@ -618,7 +635,7 @@ class CourseGraphNodes:
                     reason="",
                     memo="",
                     cost=candidate.cost,
-                    place=venue.place,
+                    place=venue.for_candidate(candidate).place,
                 )
                 for sequence, (candidate, venue) in enumerate(visits, start=1)
             ]
@@ -668,7 +685,7 @@ class CourseGraphNodes:
                 novel = await self.history.record_if_novel(
                     history_key(request),
                     {visit[1].place.placeId for day in selected for visit in day},
-                    metadata=_selection_metadata(selected),
+                    metadata=_selection_metadata(selected, state.get("area_plan", ())),
                 )
             if not novel:
                 _progress("repeated_supplemental", language=request.language)
@@ -766,36 +783,10 @@ class CourseGraphNodes:
         )
         return {"course": course}
 
-    async def _read_history(
-        self, request: CourseRequestSchema
-    ) -> tuple[list[set[str]], list[dict]]:
-        # One transaction supplies both views of the same recent history.
-        profiles = await self.history.recent_profiles(history_key(request))
-        return [set(item["place_ids"]) for item in profiles], profiles
-
     @staticmethod
     def _recent_areas(state: CourseState) -> list[str]:
-        return sorted({value for item in state.get("recent_profiles", []) for value in item.get("areas", [])})[:30]
-
-    def _history_feedback(self, state: CourseState) -> str:
-        profiles = state.get("recent_profiles", [])
-        experiences = sorted(
-            {value for item in profiles for value in item.get("experiences", [])}
+        """Keep the first occurrence of each neighborhood in newest-first history."""
+        areas = dict.fromkeys(
+            area for profile in state["recent_profiles"] for area in profile.get("areas", [])
         )
-        return (
-            budget_guidance(state["request"], _estimated_travel_cost(state))
-            + "\n"
-            + (
-                (
-                    "최근 계획 권역: "
-                    + ", ".join(self._recent_areas(state))
-                    + ". 최근 경험 구성: "
-                    + ", ".join(experiences)
-                    + ". "
-                    "이미 확정된 일차의 거점과 동네를 유지하면서 최근 여행과 다른 장소를 우선하세요. 낮은 취향을 다양성 때문에 강제하지 마세요. "
-                    "각 후보에 계획의 거점 도시 / 방문 동네를 planned_area로 작성하고 실제 사용자 취향에 맞는 experiences를 작성하세요."
-                )
-                if profiles
-                else ""
-            )
-        )
+        return list(areas)[:MAX_RECENT_AREAS]

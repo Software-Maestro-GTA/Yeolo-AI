@@ -36,8 +36,8 @@ async def test_recovery_retries_only_incomplete_day_and_preserves_successful_mat
     places[replacement.name] = VerifiedPlace(places[previous_dinner.name].place.model_copy(update={
         'placeId': 'places/dinner-alternative', 'placeName': replacement.name,
     }))
-    unmatched = Candidate(name='이미 완성된 날짜의 잘못된 대안', category='museum')
-    irrelevant = Candidate(name='이미 채워진 점심 대안', category='restaurant', meal='lunch')
+    unmatched = Candidate(name='이미 완성된 날짜의 잘못된 대안', category='CULTURE')
+    irrelevant = Candidate(name='이미 채워진 점심 대안', category='FOOD', meal='lunch')
     retry_candidates = [replacement]
     if initial_failure == 'missing_id_with_extra':
         retry_candidates.append(irrelevant)
@@ -90,6 +90,31 @@ async def test_recovery_retries_only_incomplete_day_and_preserves_successful_mat
 
 
 @pytest.mark.asyncio
+async def test_optional_venue_cannot_use_a_missing_attractions_retry(request_data, graph_dependencies):
+    provider, history, llm, draft, places = graph_dependencies
+    cafe = Candidate(name='카페', category='CAFE')
+    draft.days[0].candidates.insert(0, cafe)
+    unrelated = Candidate(name='야간 바', category='NIGHTLIFE')
+    llm.side_effect = [draft, draft.model_copy(update={'days': [DraftDay(candidates=[unrelated])]})]
+    queries = Counter()
+
+    async def search(candidate, destination):
+        queries[candidate.name] += 1
+        if candidate.name in {cafe.name, '미술관'} and queries[candidate.name] == 1:
+            raise MapsProviderError('transient')
+        return places[candidate.name]
+
+    provider.search.side_effect = search
+    result = await build_course_graph(provider, history).ainvoke({'request': request_data})
+    assert len(result['course'].itinerary.days[0].stops) == 5
+    assert queries[cafe.name] == 1 and queries['미술관'] == 2
+    assert unrelated.name not in queries
+    feedback = llm.await_args.kwargs['day_feedback'][0]
+    assert '명소 1곳 부족' in feedback and '후보 2곳' in feedback
+    assert 'ID가 같으니' not in feedback and '인접 동네' not in feedback
+
+
+@pytest.mark.asyncio
 async def test_bounded_recovery_fails_when_no_sightseeing_id_remains(request_data, graph_dependencies):
     """Meal matches alone cannot yield a successful day or a stored core course."""
     provider, history, llm, _, places = graph_dependencies
@@ -102,7 +127,11 @@ async def test_bounded_recovery_fails_when_no_sightseeing_id_remains(request_dat
     provider.search.side_effect = meals_only
     with pytest.raises(CourseGenerationError):
         await build_course_graph(provider, history).ainvoke({'request': request_data, 'attempt': 0})
-    assert llm.await_count == 5
+    assert llm.await_count == 3
+    refill, last = [call.kwargs['day_feedback'][0] for call in llm.await_args_list[1:]]
+    assert '명소 3곳 부족' in refill and '후보 4곳' in refill
+    assert '미술관' in refill and '저녁 식당' not in refill
+    assert '인접 동네' not in refill and '인접 동네' in last
     assert await history.recent(history_key(request_data)) == []
 
 
@@ -137,6 +166,6 @@ async def test_bounded_recovery_keeps_short_day_with_explicit_note(
     stops = course.itinerary.days[0].stops
     assert len(stops) == 2 + matched_core_visits
     assert {stop.place.placeName for stop in stops} == matched_names
-    assert 1 < llm.await_count <= 5
+    assert llm.await_count == 3
     assert any('방문 수를 줄였습니다' in message for message in progress)
     assert await history.recent(history_key(request_data))

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from langchain_core.exceptions import OutputParserException
 from langchain_core.runnables import RunnableLambda
 from openai import APIStatusError
 
@@ -26,7 +27,7 @@ def request_data():
 
 
 def day_draft(index=0):
-    return CourseDraft(title='후보', reason='문화 여행', days=[DraftDay(candidates=[Candidate(name=f'{index}-미술관'), Candidate(name=f'{index}-공원')])])
+    return CourseDraft(title='후보', reason='문화 여행', days=[DraftDay(candidates=[Candidate(name=f'{index}-미술관', category='CULTURE'), Candidate(name=f'{index}-공원', category='NATURE')])])
 
 
 async def respond_with_draft(prompt, **_kwargs):
@@ -57,7 +58,7 @@ async def test_sdk_deadline_is_fixed_and_local_budget_is_independent(mocker, req
     model = mocker.patch('app.agent.course_drafting.ChatOpenAI')
     model.return_value.with_structured_output.return_value = RunnableLambda(respond_with_draft)
     timeout = mocker.spy(asyncio, 'timeout')
-    result = await course_drafting._draft_day_candidates(request_data, [], day_index=0, seed='test', deadline=None if remaining is None else 100 + remaining)
+    result = await course_drafting._draft_day_candidates(request_data, day_index=0, seed='test', deadline=None if remaining is None else 100 + remaining)
     assert len(result.days) == 1
     assert model.call_args.kwargs['timeout'] == 60
     assert timeout.call_args.args == (expected_local,)
@@ -70,7 +71,7 @@ async def test_insufficient_daily_budget_starts_no_model_request(mocker, request
     model = mocker.patch('app.agent.course_drafting.ChatOpenAI')
     model.return_value.with_structured_output.return_value = RunnableLambda(respond_with_draft)
     with pytest.raises(TimeoutError):
-        await course_drafting._draft_day_candidates(request_data, [], day_index=0, seed='test', deadline=100 + remaining)
+        await course_drafting._draft_day_candidates(request_data, day_index=0, seed='test', deadline=100 + remaining)
     model.assert_not_called()
 
 
@@ -90,7 +91,7 @@ async def test_local_timeout_cancels_inflight_call_without_short_sdk_deadline(mo
     # Accelerate the local timer, leaving the requested budget observable.
     timer = mocker.patch('app.agent.course_drafting.asyncio.timeout', side_effect=lambda seconds: real_timeout(.01))
     with pytest.raises(TimeoutError):
-        await course_drafting._draft_day_candidates(request_data, [], day_index=0, seed='test')
+        await course_drafting._draft_day_candidates(request_data, day_index=0, seed='test')
     assert closed.is_set()
     assert timer.call_args.args == (60,)
     assert model.call_args.kwargs['timeout'] == 60
@@ -101,16 +102,31 @@ async def test_local_timeout_cancels_inflight_call_without_short_sdk_deadline(mo
 async def test_wrapped_transient_provider_error_retries_only_failed_day(mocker, request_data, code):
     calls = Counter()
 
-    async def generate(request, recent_ids, feedback='', *, day_index, **kwargs):
+    async def generate(request, *, feedback='', day_index, **kwargs):
         calls[day_index] += 1
         if day_index == 1 and calls[day_index] == 1:
             raise wrapped_api_error(code)
         return day_draft(day_index)
 
     mocker.patch('app.agent.course_drafting._draft_day_candidates', side_effect=generate)
-    result = await course_drafting.draft_candidates(request_data, [])
+    result = await course_drafting.draft_candidates(request_data)
     assert calls == {0: 1, 1: 2}
     assert [day.candidates[0].name for day in result.days] == ['0-미술관', '1-미술관']
+
+
+@pytest.mark.asyncio
+async def test_malformed_draft_waits_for_refill_instead_of_repeating_the_same_prompt(mocker, request_data):
+    async def generate(request, *, feedback='', day_index, **kwargs):
+        if day_index == 1:
+            raise OutputParserException('Malformed day')
+        return day_draft(day_index)
+
+    generate_mock = mocker.patch('app.agent.course_drafting._draft_day_candidates', side_effect=generate)
+    with pytest.raises(course_state.PartialDraftError) as raised:
+        await course_drafting.draft_candidates(request_data)
+    assert generate_mock.await_count == 2
+    assert set(raised.value.days) == {0}
+    assert set(raised.value.errors) == {1}
 
 
 @pytest.mark.asyncio
@@ -119,7 +135,7 @@ async def test_wrapped_invalid_argument_is_not_retried(mocker, request_data):
     error = wrapped_api_error(400)
     generate = mocker.patch('app.agent.course_drafting._draft_day_candidates', new_callable=AsyncMock, side_effect=error)
     with pytest.raises(RuntimeError) as raised:
-        await course_drafting.draft_candidates(request_data, [])
+        await course_drafting.draft_candidates(request_data)
     assert raised.value is error
     generate.assert_awaited_once()
 
@@ -146,7 +162,7 @@ async def test_retry_is_skipped_when_budget_drops_below_provider_minimum(mocker,
 
     generate_mock = mocker.patch('app.agent.course_drafting._draft_day_candidates', side_effect=generate)
     with pytest.raises(course_state.PartialDraftError):
-        await course_drafting.draft_candidates(request_data, [], deadline=120.)
+        await course_drafting.draft_candidates(request_data, deadline=120.)
     generate_mock.assert_awaited_once()
 
 
@@ -170,7 +186,7 @@ async def test_queued_day_does_not_start_after_semaphore_wait_consumes_budget(mo
 
     model.return_value.with_structured_output.return_value = RunnableLambda(respond)
     with pytest.raises(course_state.PartialDraftError) as raised:
-        await course_drafting.draft_candidates(request_data, [], deadline=130.)
+        await course_drafting.draft_candidates(request_data, deadline=130.)
     assert model.call_count == 5
     assert set(raised.value.days) == set(range(5))
     assert set(raised.value.errors) == {5}
@@ -229,7 +245,7 @@ async def test_client_cleanup_error_cannot_discard_valid_daily_candidates(mocker
     sync_client.close.side_effect = RuntimeError('private cleanup detail')
     mocker.patch.object(get_abto(), 'openai_options', return_value={'http_client': sync_client})
     mocker.patch.object(get_abto(), 'async_openai_options', return_value={'http_client': async_client})
-    result = await course_drafting._draft_day_candidates(request_data, [], day_index=0, seed='offline')
+    result = await course_drafting._draft_day_candidates(request_data, day_index=0, seed='offline')
     assert result == day_draft()
     async_client.aclose.assert_awaited_once()
     sync_client.close.assert_called_once()

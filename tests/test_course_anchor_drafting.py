@@ -34,8 +34,8 @@ def anchor_request():
 
 def anchors(lodging='검증할 호텔'):
     return AnchorCandidates(
-        arrival_airports=[AirportCandidate(name='하네다 공항', english_name='Haneda Airport', iata_code='HND')],
-        departure_airports=[AirportCandidate(name='나리타 공항', english_name='Narita Airport', iata_code='NRT')],
+        arrival_airports=[AirportCandidate(name='羽田空港', display_name='하네다 공항', iata_code='HND')],
+        departure_airports=[AirportCandidate(name='成田国際空港', display_name='나리타 공항', iata_code='NRT')],
         lodgings=[NamedLodgingCandidate(name=lodging)],
     )
 
@@ -44,7 +44,7 @@ def day_draft(index, proposed=None, costs=None):
     return CourseDraft(
         title='도쿄 여행',
         days=[DraftDay(
-            candidates=[Candidate(name=f'{index}-{slot}') for slot in range(9)],
+            candidates=[Candidate(name=f'{index}-{slot}', category='SPOT') for slot in range(9)],
             anchor_candidates=proposed or AnchorCandidates(),
             travel_estimate=costs or DayTravelEstimate(),
         )],
@@ -65,14 +65,14 @@ def test_malformed_optional_anchors_keep_valid_siblings_and_required_visits():
                              {'name': '다른 공항', 'iata_code': 'KIX'}],
         'departure_airports': [{'name': ' 하네다 공항 ', 'iata_code': 'HND'}],
         'lodgings': ['잘못된 항목', {'name': ' '}, {'name': 123},
-                     {'name': ' 실제 호텔 ', 'english_name': ' Verified Hotel '}],
+                     {'name': ' 실제 호텔 ', 'display_name': ' 실제 호텔 본관 '}],
     }
     result = CourseDraft.model_validate(raw).days[0]
     assert len(result.candidates) == 9
     assert [item.iata_code for item in result.anchor_candidates.arrival_airports] == ['HND', 'NRT']
     assert [item.iata_code for item in result.anchor_candidates.departure_airports] == ['HND']
     assert [item.name for item in result.anchor_candidates.lodgings] == ['실제 호텔']
-    assert result.anchor_candidates.lodgings[0].english_name == 'Verified Hotel'
+    assert result.anchor_candidates.lodgings[0].display_name == '실제 호텔 본관'
     raw['days'][0]['anchor_candidates'] = 'malformed optional block'
     assert CourseDraft.model_validate(raw).days[0].anchor_candidates == AnchorCandidates()
 
@@ -113,13 +113,13 @@ async def test_date_roles_share_existing_calls_and_ignore_inapplicable_proposals
     anchor_request.tripCondition.totalDays = total_days
     calls = {}
 
-    async def generate(request, recent_ids, feedback='', *, day_index, **kwargs):
+    async def generate(request, *, feedback='', day_index, **kwargs):
         assert day_index not in calls
         calls[day_index] = kwargs
         return day_draft(day_index, anchors(lodging=f'호텔 {day_index}'))
 
     mocker.patch('app.agent.course_drafting._draft_day_candidates', side_effect=generate)
-    result = await draft_candidates(anchor_request, [], airports_required=airports_required)
+    result = await draft_candidates(anchor_request, airports_required=airports_required)
     assert len(calls) == total_days
     for index, (day, role) in enumerate(zip(result.days, roles, strict=True)):
         assert assignments(calls[index]) == role
@@ -139,7 +139,7 @@ async def test_partial_failure_retains_other_dates_and_repairs_only_the_missing_
     passed_plans = []
     plan = tuple(DayAreaPlan(base_city='도쿄', neighborhood=name) for name in ('우에노', '아사쿠사', '긴자'))
 
-    async def generate(request, recent_ids, feedback='', *, day_index, **kwargs):
+    async def generate(request, *, feedback='', day_index, **kwargs):
         calls[day_index] += 1
         passed_plans.append(kwargs['area_plan'])
         if day_index == 1 and calls[day_index] <= 2:
@@ -148,13 +148,13 @@ async def test_partial_failure_retains_other_dates_and_repairs_only_the_missing_
 
     mocker.patch('app.agent.course_drafting._draft_day_candidates', side_effect=generate)
     with pytest.raises(PartialDraftError) as raised:
-        await draft_candidates(anchor_request, [], airports_required=True, area_plan=plan)
+        await draft_candidates(anchor_request, airports_required=True, area_plan=plan)
     partial = raised.value
     assert set(partial.days) == {0, 2}
     assert partial.days[0].anchor_candidates.arrival_airports == anchors().arrival_airports
     assert partial.days[2].anchor_candidates.departure_airports == anchors().departure_airports
     result = await draft_candidates(
-        anchor_request, [], pending_days=[1], existing_days=partial.days,
+        anchor_request, pending_days=[1], existing_days=partial.days,
         airports_required=True, area_plan=plan,
     )
     assert calls == Counter({0: 1, 1: 3, 2: 1})
@@ -162,8 +162,31 @@ async def test_partial_failure_retains_other_dates_and_repairs_only_the_missing_
     assert result.days[0] == partial.days[0]
     assert result.days[2] == partial.days[2]
     assert result.days[1].anchor_candidates.lodgings == anchors(lodging='호텔 1').lodgings
-    for assigned, day in zip(plan, result.days, strict=True):
-        assert {candidate.planned_area for candidate in day.candidates} == {assigned.label}
+    for index, day in enumerate(result.days):
+        assert day.candidates == day_draft(index).days[0].candidates
+
+
+@pytest.mark.asyncio
+async def test_invalid_visit_categories_preserve_valid_anchors_and_estimates_for_refill(mocker, anchor_request):
+    costs = DayTravelEstimate(
+        arrival_transport=TransportEstimate(mode='air', cost_krw=111_000), lodging_cost=80_000,
+    )
+    raw = day_draft(0, anchors(), costs).model_dump()
+    raw['days'][0]['candidates'] = [{'name': '도쿄 국립박물관', 'category': '박물관'}]
+    first = CourseDraft.model_validate(raw).days[0]
+    assert first.candidates == []
+    boundary = mocker.patch('app.agent.course_drafting._draft_day_candidates', return_value=day_draft(0))
+    result = await draft_candidates(
+        anchor_request, pending_days=[0], existing_days={i: day_draft(i).days[0] for i in (1, 2)},
+        existing_anchors={0: first.anchor_candidates}, existing_travel_estimates={0: first.travel_estimate},
+    )
+    boundary.assert_awaited_once()
+    options = boundary.call_args.kwargs
+    assert assignments(options) == (False, False, False)
+    assert not options['estimate_arrival_transport'] and not options['estimate_lodging']
+    assert result.days[0].travel_estimate == costs
+    assert result.days[0].anchor_candidates.lodgings == anchors().lodgings
+    assert result.days[0].anchor_candidates.arrival_airports == anchors().arrival_airports
 
 
 @pytest.mark.asyncio
@@ -176,7 +199,7 @@ async def test_sightseeing_repair_only_requests_missing_anchor_roles(mocker, anc
     )
     boundary = mocker.patch('app.agent.course_drafting._draft_day_candidates', return_value=day_draft(0, proposed))
     result = await draft_candidates(
-        anchor_request, [], pending_days=[0],
+        anchor_request, pending_days=[0],
         existing_days={index: day_draft(index).days[0] for index in (1, 2)},
         existing_anchors={0: retained}, airports_required=True,
     )
@@ -215,7 +238,7 @@ def test_invalid_optional_costs_preserve_valid_estimates_and_visits():
 async def test_each_date_estimates_only_applicable_costs_and_drops_non_air_anchors(mocker, anchor_request):
     calls = {}
 
-    async def generate(request, recent_ids, feedback='', *, day_index, **kwargs):
+    async def generate(request, *, feedback='', day_index, **kwargs):
         calls[day_index] = kwargs
         return day_draft(day_index, anchors(), DayTravelEstimate(
             arrival_transport=TransportEstimate(mode='ground', cost_krw=42_000),
@@ -224,7 +247,7 @@ async def test_each_date_estimates_only_applicable_costs_and_drops_non_air_ancho
         ))
 
     mocker.patch('app.agent.course_drafting._draft_day_candidates', side_effect=generate)
-    days = (await draft_candidates(anchor_request, [])).days
+    days = (await draft_candidates(anchor_request)).days
 
     assert len(calls) == 3
     assert [
@@ -258,7 +281,7 @@ async def test_repair_estimates_only_missing_costs_and_keeps_known_costs(mocker,
         'app.agent.course_drafting._draft_day_candidates', return_value=day_draft(0, anchors(), updated),
     )
 
-    draft = await draft_candidates(anchor_request, [], existing_travel_estimates={0: retained})
+    draft = await draft_candidates(anchor_request, existing_travel_estimates={0: retained})
 
     assert boundary.call_args.kwargs['retained_estimates'] == retained
     assert boundary.call_args.kwargs['estimate_departure_transport']

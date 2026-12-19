@@ -21,8 +21,8 @@ from app.services.course_anchor_selection import (
     resolve_course_anchors,
 )
 
-NARITA = AirportCandidate(name='成田国際空港', english_name='Narita Airport', iata_code='NRT')
-HANEDA = AirportCandidate(name='羽田空港', english_name='Haneda Airport', iata_code='HND')
+NARITA = AirportCandidate(name='成田国際空港', display_name='나리타 국제공항', iata_code='NRT')
+HANEDA = AirportCandidate(name='羽田空港', display_name='하네다 공항', iata_code='HND')
 HOTEL_EAST = NamedLodgingCandidate(name='Tokyo East Hotel', display_name='도쿄 이스트 호텔')
 HOTEL_WEST = NamedLodgingCandidate(name='Tokyo West Hotel', display_name='도쿄 웨스트 호텔')
 

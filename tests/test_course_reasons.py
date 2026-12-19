@@ -45,12 +45,29 @@ def content_day(*categories):
 @pytest.mark.parametrize('score', [1, 2, 3, 4, 5])
 def test_only_explicit_high_compatible_scores_become_evidence(score):
     profile = profile_with_scores(travelPurpose__culturalExperience=score, travelPurpose__natureExploration=5)
-    evidence = preference_evidence(profile, 'museum')
+    evidence = preference_evidence(profile, 'CULTURE')
     assert [(value, rule.label) for value, rule in evidence] == ([(score, '문화 체험')] if score >= 4 else [])
     assert preference_evidence(profile, 'unknown_provider_type') == []
 
 
-@pytest.mark.parametrize('category', ['restaurant', 'ramen_restaurant', 'sushi_restaurant'])
+@pytest.mark.parametrize('category', ['FOOD', 'restaurant', 'ramen_restaurant', 'sushi_restaurant'])
 def test_food_types_share_gourmet_evidence_without_claiming_dietary_safety(category):
     profile = profile_with_scores(travelPurpose__gourmet=5, foodPreference__dietaryRestriction=5)
     assert [rule.label for _, rule in preference_evidence(profile, category)] == ['미식']
+
+
+@pytest.mark.parametrize(('category', 'expected'), [
+    ('SPOT', ['sightseeing']), ('CULTURE', ['viewing', 'sightseeing']),
+    ('NATURE', ['natureExploration', 'sightseeing']), ('CAFE', ['cafeDessert']),
+    ('NIGHTLIFE', ['nightlife']), ('ACTIVITY', ['activity']),
+    ('LODGING', []), ('AIRPORT', []), ('unknown_provider_type', []),
+])
+def test_broad_categories_do_not_imply_specific_attractions_or_activities(category, expected):
+    profile = profile_with_scores(
+        travelPurpose__sightseeing=5, travelPurpose__natureExploration=4,
+        travelPurpose__activity=4, travelPurpose__shopping=5, travelPurpose__wellness=5,
+        activityPreference__viewing=5, activityPreference__nightlife=5,
+        preferredLocationType__historicalCity=5, preferredLocationType__beachResort=5,
+        preferredLocationType__themeParkResort=5, foodPreference__cafeDessert=4,
+    )
+    assert [rule.field for _, rule in preference_evidence(profile, category)] == expected

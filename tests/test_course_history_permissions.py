@@ -167,4 +167,4 @@ async def test_history_metadata_cannot_override_verified_place_ids(tmp_path):
     with sqlite3.connect(history.path) as db:
         db.execute('INSERT INTO courses VALUES (?, ?, ?, ?)', ('user', 'record', '["verified"]', time.time()))
         db.execute('INSERT INTO course_plans VALUES (?, ?, ?)', ('user', 'record', json.dumps({'place_ids': ['spoofed'], 'attraction_ids': ['verified', 'spoofed'], 'areas': ['  Seoul  '], 'experiences': ['culture', 'invented']})))
-    assert await history.recent_profiles('user') == [{'place_ids': ['verified'], 'attraction_ids': ['verified'], 'areas': ['seoul'], 'experiences': ['culture']}]
+    assert await history.recent_profiles('user') == [{'place_ids': ['verified'], 'attraction_ids': ['verified'], 'areas': ['seoul']}]

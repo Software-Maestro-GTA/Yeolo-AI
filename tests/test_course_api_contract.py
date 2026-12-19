@@ -119,13 +119,9 @@ async def test_production_endpoint_graph_and_serializer_emit_exact_public_contra
 
         mocker.patch('app.agent.course_nodes.write_place_copy', side_effect=approved_copy)
 
-    aliases = {candidate.name: candidate.english_name for candidate in draft.days[0].candidates}
-    search_ids = {}
-    for name, venue in venues.items():
-        identifier = venue.place.placeId.removeprefix('places/')
-        search_ids[name] = identifier
-        if alias := aliases[name]:
-            search_ids[alias] = identifier
+    museum = draft.days[0].candidates[0]
+    museum.display_name = '서울 시립미술관 본관'
+    search_ids = {name: venue.place.placeId.removeprefix('places/') for name, venue in venues.items()}
     searches = []
 
     def respond(outgoing):
@@ -181,9 +177,11 @@ async def test_production_endpoint_graph_and_serializer_emit_exact_public_contra
     assert len(stops) == 5
     assert {stop["place"]["placeId"] for stop in stops} == set(search_ids.values())
     assert [stop["sequence"] for stop in stops] == [1, 2, 3, 4, 5]
-    assert {stop["place"]["placeName"] for stop in stops} == set(venues)
+    expected_names = {identifier: name for name, identifier in search_ids.items()}
+    expected_names[search_ids[museum.name]] = museum.display_name
+    assert {stop["place"]["placeId"]: stop["place"]["placeName"] for stop in stops} == expected_names
     assert {stop["place"]["category"] for stop in stops} == {"SPOT", "FOOD"}
-    assert set(searches) == set(search_ids)
+    assert sorted(searches) == sorted(search_ids)
     llm.assert_awaited_once()
     assert llm.call_args.args[0].language == 'ko'
     assert factory.call_args.kwargs['language'] == 'ko'

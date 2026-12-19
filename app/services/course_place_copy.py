@@ -41,8 +41,8 @@ visitor advice and explanations of the plan, with venue-specific details left
 unconfirmed. itinerary_context describes the previous/next selected visit, or
 null at a day boundary. Use it only to explain sequence or variety, never infer
 distance, convenience or arrival time.
-display_name is a search/display alias, not an official name or evidence of any
-attribute. Do not infer facts from the name or from your knowledge of the venue.
+display_name is the label shown in the itinerary. Do not infer an official name,
+attributes or other facts from the label or from your knowledge of the venue.
 No opening hours, availability, prices, bookings, facilities, signature dishes,
 specific exhibits, history, popularity, crowding, views, accessibility, dietary
 safety, weather, or seasonal conditions are established. Do not assert them.

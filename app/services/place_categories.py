@@ -1,11 +1,12 @@
-"""Map raw itinerary categories to the stable public app categories."""
+"""Share visit categories with the course schema and map legacy place types."""
 
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 
-PlaceCategoryCode = Literal[
+CandidateCategory = Literal[
     'FOOD', 'CAFE', 'SPOT', 'CULTURE', 'NATURE', 'ACTIVITY', 'NIGHTLIFE',
-    'LODGING', 'AIRPORT',
 ]
+CANDIDATE_CATEGORIES = frozenset(get_args(CandidateCategory))
+PlaceCategoryCode = Literal[CandidateCategory, 'LODGING', 'AIRPORT']
 
 PLACE_CATEGORY_LABELS: dict[PlaceCategoryCode, str] = {
     'FOOD': '맛집·미식',

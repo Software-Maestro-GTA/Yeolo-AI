@@ -40,7 +40,7 @@ def _history_entry(serialized_ids: str, serialized_metadata: str | None) -> dict
     fields = {
         name: [value for value in metadata.get(name, []) if isinstance(value, str)]
         if isinstance(metadata.get(name), list) else []
-        for name in ('attraction_ids', 'areas', 'experiences')
+        for name in ('attraction_ids', 'areas')
     }
     return {'place_ids': ids, **clean_metadata(fields, set(ids))}
 

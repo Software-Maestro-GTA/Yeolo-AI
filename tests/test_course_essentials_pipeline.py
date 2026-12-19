@@ -40,8 +40,8 @@ async def test_four_day_course_and_anchors_use_text_search_ids_only(mocker, tmp_
     for day_index in range(4):
         candidates = []
         for index, (category, meal) in enumerate([
-            ('museum', 'none'), ('restaurant', 'lunch'), ('park', 'none'),
-            ('restaurant', 'dinner'), ('art_gallery', 'none'),
+            ('CULTURE', 'none'), ('FOOD', 'lunch'), ('NATURE', 'none'),
+            ('FOOD', 'dinner'), ('CULTURE', 'none'),
         ]):
             name = f'장소 {day_index}-{index}'
             ids_by_name[name] = f'venue-{day_index}-{index}'
@@ -49,9 +49,9 @@ async def test_four_day_course_and_anchors_use_text_search_ids_only(mocker, tmp_
                                         stay_minutes=30 if meal == 'none' else 45,
                                         cost=0 if meal == 'none' else 15000))
         proposals.append(DraftDay(candidates=candidates))
-    arrival = AirportCandidate(name='하네다 공항', iata_code='HND')
-    departure = AirportCandidate(name='나리타 공항', iata_code='NRT')
-    first_hotel = NamedLodgingCandidate(name='도쿄 호텔')
+    arrival = AirportCandidate(name='하네다 공항', display_name='도쿄 하네다 국제공항', iata_code='HND')
+    departure = AirportCandidate(name='나리타 공항', display_name='나리타 국제공항', iata_code='NRT')
+    first_hotel = NamedLodgingCandidate(name='도쿄 호텔', display_name='도쿄 호텔 EAST')
     next_hotel = NamedLodgingCandidate(name='우에노 호텔')
     proposals[0].anchor_candidates = AnchorCandidates(arrival_airports=[arrival], lodgings=[first_hotel])
     proposals[1].anchor_candidates = AnchorCandidates(lodgings=[first_hotel])
@@ -103,6 +103,10 @@ async def test_four_day_course_and_anchors_use_text_search_ids_only(mocker, tmp_
     first, second, third, last = [day['stops'] for day in days]
     assert first[0]['place']['placeId'] == 'airport-HND'
     assert last[-1]['place']['placeId'] == 'airport-NRT'
+    assert first[0]['place']['placeName'] == arrival.display_name
+    assert last[-1]['place']['placeName'] == departure.display_name
+    assert first[-1]['place']['placeName'] == second[-1]['place']['placeName'] == first_hotel.display_name
+    assert third[-1]['place']['placeName'] == next_hotel.name
     assert [stops[-1]['place']['placeId'] for stops in (first, second, third)] == [
         'hotel-Tokyo', 'hotel-Tokyo', 'hotel-Ueno',
     ]

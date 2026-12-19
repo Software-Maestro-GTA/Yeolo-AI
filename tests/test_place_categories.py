@@ -1,4 +1,4 @@
-"""Verify display groups without changing internal itinerary categories."""
+"""Verify ordinary visit roles and public serialization of place categories."""
 
 import pytest
 from pydantic import ValidationError
@@ -48,14 +48,9 @@ def test_public_contract_rejects_raw_provider_types_and_unknown_codes(raw_type):
 
 
 @pytest.mark.parametrize('category', ['museum', 'market', 'brunch_restaurant', 'dessert_restaurant', 'hospital', 'hotel', 'airport'])
-def test_public_serialization_preserves_internal_meal_and_tourism_evidence(category):
-    """Public FOOD/SPOT groups must never replace raw safety or copy inputs."""
+def test_public_serialization_does_not_mutate_legacy_types_or_anchor_ids(category):
     raw = InternalPlaceSchema(placeId='places/id', placeName='장소', category=category)
-    venue = VerifiedPlace(raw)
-    proposal = Candidate(name='장소', meal='none')
     before = raw.model_dump()
-    meal_before = meal_category_supported(raw.category, 'dinner')
-    core_before = _core_visit((proposal, venue))
     stop = StopSchema(sequence=1, stayMinutes=60, memo='방문 팁', reason='추천 이유',
                       place=raw)
     wire = stop.model_dump(by_alias=True, context={'public_response': True})
@@ -67,8 +62,21 @@ def test_public_serialization_preserves_internal_meal_and_tourism_evidence(categ
     assert raw.placeId == stop.place.placeId == 'places/id'
     assert raw.model_dump() == before
     assert InternalPlaceSchema.model_validate(before).category == category
-    assert meal_category_supported(raw.category, 'dinner') == meal_before
-    assert _core_visit((proposal, venue)) == core_before
+
+
+@pytest.mark.parametrize(('category', 'core', 'dinner'), [
+    ('FOOD', False, True), ('CAFE', False, False), ('NIGHTLIFE', False, False),
+    ('SPOT', True, False), ('CULTURE', True, False), ('NATURE', True, False),
+    ('ACTIVITY', True, False),
+])
+def test_visit_roles_use_the_same_codes_before_and_after_serialization(category, core, dinner):
+    proposal = Candidate(name='장소', category=category, meal='none')
+    raw = InternalPlaceSchema(placeId='places/id', placeName='장소', category=category)
+    wire = raw.model_dump(context={'public_response': True})
+    assert wire['category'] == category
+    for place in (raw, PlaceSchema.model_validate(wire)):
+        assert meal_category_supported(place.category, 'dinner') is dinner
+        assert _core_visit((proposal, VerifiedPlace(place))) is core
 
 
 @pytest.mark.parametrize('mode', ['validation', 'serialization'])

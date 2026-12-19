@@ -17,7 +17,7 @@ from tests.test_verified_maps import search_body, search_response
 
 @pytest.fixture
 def airport_candidate() -> AirportCandidate:
-    return AirportCandidate(name='成田国際空港', english_name='Narita International Airport', iata_code='NRT')
+    return AirportCandidate(name='成田国際空港', display_name='나리타 국제공항', iata_code='NRT')
 
 
 @pytest.fixture
@@ -34,12 +34,11 @@ async def test_airport_lookup_resolves_only_ids_and_reuses_matches(airport_candi
         calls.append(search_body(request))
         return search_response('airport-id')
 
-    candidate = airport_candidate.model_copy(update={'display_name': '나리타 국제공항'})
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         provider = VerifiedMapsProvider(client=client, api_key='offline')
         destination = await provider.resolve_destination(country_label, '도쿄')
-        airport = await provider.search_airport_candidate(candidate, destination)
-        assert await provider.search_airport_candidate(candidate, destination) == airport
+        airport = await provider.search_airport_candidate(airport_candidate, destination)
+        assert await provider.search_airport_candidate(airport_candidate, destination) == airport
 
     assert {(body['textQuery'], body['languageCode']) for body in calls} == {
         (f'成田国際空港, 도쿄, {country_label}', 'ko'),
@@ -49,7 +48,7 @@ async def test_airport_lookup_resolves_only_ids_and_reuses_matches(airport_candi
     assert airport is not None
     stop = StopSchema(sequence=1, stayMinutes=30, memo='', reason='', cost=0, place=airport.place)
     public_place = stop.model_dump(by_alias=True, context={'public_response': True})['place']
-    assert public_place == {'placeId': 'airport-id', 'placeName': candidate.display_name, 'category': 'AIRPORT'}
+    assert public_place == {'placeId': 'airport-id', 'placeName': airport_candidate.display_name, 'category': 'AIRPORT'}
     assert PlaceSchema.model_validate(public_place).category == 'AIRPORT'
     assert set(provider.metrics.snapshot()['skus']) == {'text_search_ids'}
 
@@ -69,7 +68,7 @@ async def test_airport_name_and_code_must_agree_on_the_leading_hit(airport_candi
 
 
 @pytest.mark.asyncio
-async def test_name_alias_can_resolve_an_airport_ranked_below_a_terminal(airport_candidate, airport_destination):
+async def test_airport_ranked_below_a_terminal_is_rejected_without_searching_display_name(airport_candidate, airport_destination):
     queries = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -83,9 +82,9 @@ async def test_name_alias_can_resolve_an_airport_ranked_below_a_terminal(airport
         provider = VerifiedMapsProvider(client=client, api_key='offline')
         airport = await provider.search_airport_candidate(airport_candidate, airport_destination)
 
-    assert set(queries) == {'成田国際空港, 도쿄, 일본', 'NRT airport, 일본', 'Narita International Airport, 도쿄, 일본'}
-    assert airport is not None and airport.place.placeId == 'airport-id'
-    assert airport.place.placeName == airport_candidate.english_name
+    assert set(queries) == {'成田国際空港, 도쿄, 일본', 'NRT airport, 일본'}
+    assert len(queries) == 2
+    assert airport is None
 
 
 @pytest.mark.asyncio
@@ -131,7 +130,7 @@ async def test_airport_cancellation_joins_both_searches(airport_candidate, airpo
 
 @pytest.mark.asyncio
 async def test_generated_airport_name_cannot_bind_a_different_iata_airport(airport_destination):
-    candidate = AirportCandidate(name='하네다 공항', english_name='Haneda Airport', iata_code='NRT')
+    candidate = AirportCandidate(name='하네다 공항', display_name='하네다 공항', iata_code='NRT')
     queries = []
 
     def respond(request: httpx.Request) -> httpx.Response:
@@ -145,4 +144,4 @@ async def test_generated_airport_name_cannot_bind_a_different_iata_airport(airpo
         provider = VerifiedMapsProvider(client=client, api_key='offline')
         assert await provider.search_airport_candidate(candidate, airport_destination) is None
 
-    assert set(queries) == {'하네다 공항, 도쿄, 일본', 'Haneda Airport, 도쿄, 일본', 'NRT airport, 일본'}
+    assert set(queries) == {'하네다 공항, 도쿄, 일본', 'NRT airport, 일본'}

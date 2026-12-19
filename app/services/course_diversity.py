@@ -2,10 +2,7 @@
 
 import unicodedata
 from collections.abc import Iterable
-from typing import Literal
 
-type Experience = Literal['nature', 'culture', 'history', 'shopping', 'food', 'relaxation', 'activity']
-EXPERIENCES = {'nature', 'culture', 'history', 'shopping', 'food', 'relaxation', 'activity'}
 MAX_OVERLAP = .4
 
 
@@ -40,19 +37,15 @@ def overlap_scores(place_ids: Iterable[str], attraction_ids: Iterable[str], rece
     }
 
 
-def planning_overlap(values: Iterable[str], profiles: list[dict], field: str) -> float:
-    """Compare model planning labels; these are preferences, not map facts."""
-    current = {normalize_area(value) for value in values if value.strip()}
-    return max((_overlap(current, {normalize_area(value) for value in item.get(field, []) if isinstance(value, str) and value.strip()}) for item in profiles), default=0.)
-
-
 def clean_metadata(metadata: dict | None, place_ids: set[str]) -> dict:
     """Whitelist IDs and bounded model planning text; discard provider content."""
     source = metadata or {}
-    areas = source.get('areas', [])
-    experiences = source.get('experiences', [])
+    areas = dict.fromkeys(
+        normalize_area(value)[:100]
+        for value in source.get('areas', [])
+        if isinstance(value, str) and value.strip()
+    )
     return {
         'attraction_ids': sorted(set(source.get('attraction_ids', [])) & place_ids),
-        'areas': sorted({normalize_area(value)[:100] for value in areas if isinstance(value, str) and value.strip()})[:30],
-        'experiences': sorted({value for value in experiences if isinstance(value, str) and value in EXPERIENCES}),
+        'areas': list(areas)[:30],
     }

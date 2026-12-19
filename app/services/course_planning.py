@@ -1,6 +1,10 @@
-"""Select compatible visits and rank geographic and experiential diversity."""
+"""Select compatible visits and rank overlap with recently visited places."""
 
-from app.agent.course_state import Visit
+from collections.abc import Iterable, Sequence
+from itertools import chain
+
+from app.agent.course_area_plan import DayAreaPlan
+from app.agent.course_state import Candidate, Visit
 from app.agent.tools.verified_maps import (
     VerifiedPlace,
     meal_category_supported,
@@ -11,27 +15,26 @@ from app.services.course_diversity import (
     MAX_OVERLAP,
     normalize_area,
     overlap_scores,
-    planning_overlap,
 )
-from app.services.course_reasons import CAFE
 
 
-def _meal_capable(venue: VerifiedPlace) -> bool:
-    return any(
-        meal_category_supported(venue.place.category, meal)
-        for meal in ("lunch", "dinner")
-    )
+def _required_role(candidate: Candidate, venue: VerifiedPlace | None = None) -> str | None:
+    """Identify a mandatory slot consistently before and after a Maps lookup."""
+    category = venue.place.category if venue else candidate.category
+    if candidate.meal in ("lunch", "dinner") and meal_category_supported(category, candidate.meal):
+        return candidate.meal
+    if candidate.meal == "none" and tourism_category_supported(category):
+        return "none"
+    return None
 
 
 def _core_visit(item: Visit) -> bool:
-    """Count verified sightseeing venues; food and cafe stops never replace them."""
-    candidate, venue = item
-    return (
-        candidate.meal == "none"
-        and tourism_category_supported(venue.place.category)
-        and not _meal_capable(venue)
-        and venue.place.category not in CAFE
-    )
+    """Count only sightseeing stops towards the required daily visits."""
+    return _required_role(*item) == "none"
+
+
+def _attraction_ids(visits: Iterable[Visit]) -> set[str]:
+    return {visit[1].place.placeId for visit in visits if _core_visit(visit)}
 
 
 def _pace_limit(request: CourseRequestSchema) -> int:
@@ -41,52 +44,40 @@ def _pace_limit(request: CourseRequestSchema) -> int:
     return {"slow_stay": 5, "long_stay": 5, "dense_schedule": 7}.get(pace, 6)
 
 
-def _selection_metadata(selected: list[list[Visit]]) -> dict:
-    """Remember only selected attraction IDs and their original model choices."""
-    attractions = [
-        (candidate, venue)
-        for day in selected
-        for candidate, venue in day
-        if _core_visit((candidate, venue))
+def _selection_metadata(
+    selected: list[list[Visit]], area_plan: Sequence[DayAreaPlan] = ()
+) -> dict[str, list[str]]:
+    """Collect selected attraction IDs and the original daily area plan for history.
+
+    Args:
+        selected: Visits in itinerary date order.
+        area_plan: Optional day plans in the same order.
+    Returns:
+        Unique attraction IDs and normalized labels, last day first. Days
+        planned with a fallback city alone contribute no neighborhood.
+    """
+    areas = [
+        normalize_area(area.label)
+        for day, area in zip(selected, area_plan)
+        if day and area.neighborhood
     ]
     return {
-        "attraction_ids": sorted({venue.place.placeId for _, venue in attractions}),
-        "areas": sorted(
-            {
-                normalize_area(candidate.planned_area)
-                for candidate, _ in attractions
-                if candidate.planned_area.strip()
-            }
-        ),
-        "experiences": sorted(
-            {value for candidate, _ in attractions for value in candidate.experiences}
-        ),
+        "attraction_ids": sorted(_attraction_ids(chain.from_iterable(selected))),
+        "areas": list(dict.fromkeys(reversed(areas))),
     }
 
 
-def _diversity_rank(path: list[Visit], profiles: list[dict]) -> tuple:
-    metadata = _selection_metadata([path])
+def _diversity_rank(path: list[Visit], profiles: list[dict]) -> tuple[bool, float, float]:
+    """Compare venue IDs because all alternatives share the same planned area."""
     scores = overlap_scores(
-        [venue.place.placeId for _, venue in path], metadata["attraction_ids"], profiles
-    )
-    # Rank diversity after the common visit floor; extra stops are optional.
-    areas = {
-        normalize_area(candidate.planned_area)
-        for candidate, _ in path
-        if candidate.planned_area.strip()
-    }
-    area_overlap = planning_overlap(metadata["areas"], profiles, "areas")
-    misses_target = (
-        max(scores["attraction_overlap"], scores["place_overlap"], area_overlap)
-        > MAX_OVERLAP
+        [venue.place.placeId for _, venue in path],
+        _attraction_ids(path),
+        profiles,
     )
     return (
-        misses_target,
+        max(scores.values()) > MAX_OVERLAP,
         scores["attraction_overlap"],
         scores["place_overlap"],
-        area_overlap,
-        max(0, len(areas) - 1),
-        planning_overlap(metadata["experiences"], profiles, "experiences"),
     )
 
 

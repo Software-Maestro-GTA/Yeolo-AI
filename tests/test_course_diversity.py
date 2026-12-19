@@ -8,15 +8,15 @@ from itertools import combinations
 from unittest.mock import AsyncMock
 
 import pytest
-from pydantic import ValidationError
 
+from app.agent.course_area_plan import DayAreaPlan
 from app.agent.tools.verified_maps import InternalPlaceSchema as PlaceSchema
 from app.schemas.course import CourseRequestSchema
 
 
-def profile(ids, attractions=None, areas=(), experiences=()):
+def profile(ids, attractions=None, areas=()):
     """Build internal history from IDs and model planned text, never provider content."""
-    return {'place_ids': list(ids), 'attraction_ids': list(attractions or ()), 'areas': list(areas), 'experiences': list(experiences)}
+    return {'place_ids': list(ids), 'attraction_ids': list(attractions or ()), 'areas': list(areas)}
 
 
 @pytest.mark.parametrize(('current', 'attractions', 'recent', 'expected'), [
@@ -35,16 +35,27 @@ def test_overlap_detects_restaurant_only_swaps_and_uses_max_individual_history(c
     assert (result['place_overlap'], result['attraction_overlap']) == expected
 
 
-def test_area_normalization_and_candidate_metadata_remain_internal():
+def test_selection_uses_city_and_neighborhood_from_plan_and_skips_city_only_fallback():
     from app.agent.course_state import Candidate
-    from app.services.course_diversity import normalize_area
+    from app.agent.tools.verified_maps import VerifiedPlace
+    from app.services.course_planning import _selection_metadata
 
-    assert normalize_area('  Ｓｅｏｕｌ   Forest ') == 'seoul forest'
-    candidate = Candidate(name='기존 초안')
-    assert candidate.planned_area == '' and candidate.experiences == []
-    with pytest.raises(ValidationError):
-        Candidate(name='메타데이터', experiences=['unsupported_experience'])
-    assert 'planned_area' not in PlaceSchema.model_fields
+    plan = (
+        DayAreaPlan(base_city='Osaka', neighborhood='Central'),
+        DayAreaPlan(base_city='Ｔｏｋｙｏ', neighborhood='Central'),
+        DayAreaPlan(base_city='Kyoto'),
+    )
+    selected = [
+        [(
+            Candidate(name=name, category='SPOT'),
+            VerifiedPlace(PlaceSchema(placeId=name, placeName=name, category='SPOT')),
+        )]
+        for name in ('spot-1', 'spot-2', 'spot-3')
+    ]
+    assert _selection_metadata(selected, plan) == {
+        'attraction_ids': ['spot-1', 'spot-2', 'spot-3'],
+        'areas': ['tokyo / central', 'osaka / central'],
+    }
 
 
 @pytest.mark.asyncio
@@ -65,10 +76,10 @@ async def test_history_reads_legacy_database_and_new_metadata_without_map_conten
     entry = next(item for item in entries if 'new' in item['place_ids'])
     assert set(entry['attraction_ids']) == {'new'}
     assert entry['areas'] == ['seoul forest']
-    assert entry['experiences'] == ['nature']
+    assert 'experiences' not in entry
     with sqlite3.connect(path) as db:
         dump = '\n'.join(db.iterdump())
-    assert 'MUST NOT PERSIST' not in dump and 'latitude' not in dump
+    assert 'MUST NOT PERSIST' not in dump and 'latitude' not in dump and 'experiences' not in dump
     assert await history.recent('user') == [set(item['place_ids']) for item in entries]
 
 
@@ -115,16 +126,15 @@ def diversity_dependencies(tmp_path, mocker):
     request = CourseRequestSchema.model_validate({'userId': '550e8400-e29b-41d4-a716-446655440000', 'language': 'ko', 'mbti': 'INTJ', 'tripCondition': {'destinationCountry': '대한민국', 'destinationCity': '서울특별시', 'startDate': '2026-10-05', 'totalDays': 1, 'budget': 900000}})
     places = {}
 
-    def make_draft(area, version='', *, same_attractions=False):
+    def make_draft(area):
         index = {'광화문 북촌': 0, '성수 서울숲': 1, '마포 망원': 2}[area]
         candidates = []
-        for number, (role, category) in enumerate([('none', 'museum'), ('lunch', 'restaurant'), ('none', 'park'), ('dinner', 'restaurant'), ('none', 'art_gallery')]):
-            suffix = '' if same_attractions and role == 'none' else version
-            name = f'{area}-{number}{suffix}'
-            candidate = Candidate(name=name, meal=role, stay_minutes=45, planned_area=area, experiences=['culture' if category == 'museum' else 'nature' if category == 'park' else 'food'])
+        for number, (role, category) in enumerate([('none', 'CULTURE'), ('lunch', 'FOOD'), ('none', 'NATURE'), ('dinner', 'FOOD'), ('none', 'ACTIVITY')]):
+            name = f'{area}-{number}'
+            candidate = Candidate(name=name, meal=role, stay_minutes=45, category=category)
             candidates.append(candidate)
-            places[name] = VerifiedPlace(PlaceSchema(placeId=f'places/area-{index}-{number}{suffix}', placeName=name, category=category))
-        return CourseDraft(title=f'계획 {area}{version}', reason='취향을 유지한 계획', days=[DraftDay(candidates=candidates)])
+            places[name] = VerifiedPlace(PlaceSchema(placeId=f'places/area-{index}-{number}', placeName=name, category=category))
+        return CourseDraft(title=f'계획 {area}', days=[DraftDay(candidates=candidates)])
 
     drafts = {area: make_draft(area) for area in ('광화문 북촌', '성수 서울숲', '마포 망원')}
     provider = mocker.Mock()
@@ -132,22 +142,25 @@ def diversity_dependencies(tmp_path, mocker):
     provider.search = AsyncMock(side_effect=lambda candidate, destination: places[candidate.name])
 
     llm = mocker.patch('app.agent.course_nodes.draft_candidates', new_callable=AsyncMock)
+    planner = mocker.patch('app.agent.course_nodes.plan_course_areas', return_value=(DayAreaPlan(base_city='서울특별시'),))
+    mocker.patch('app.agent.course_nodes.write_place_copy', side_effect=lambda request, course, **kwargs: course)
     history = CourseHistory(tmp_path / 'actual-history.sqlite3')
-    return request, provider, history, llm, drafts, places, make_draft
+    return request, provider, history, llm, drafts, places, planner
 
 
 def course_attractions(course):
-    return {stop.place.placeId for day in course.itinerary.days for stop in day.stops if stop.place.category not in {'restaurant', 'cafe'}}
+    return {stop.place.placeId for day in course.itinerary.days for stop in day.stops if stop.place.category not in {'FOOD', 'CAFE', 'NIGHTLIFE'}}
 
 
 @pytest.mark.asyncio
-async def test_completed_courses_feed_history_into_the_next_draft(diversity_dependencies):
-    """Pass prior matched IDs and planned areas into successive single drafts."""
+async def test_completed_courses_inform_only_the_next_area_plan(diversity_dependencies):
+    """The planner receives recent neighborhoods while daily proposals use this trip."""
     from app.agent.course_graph import build_course_graph
     from app.services.course_history import history_key
 
-    request, provider, history, llm, drafts, places, _ = diversity_dependencies
+    request, provider, history, llm, drafts, places, planner = diversity_dependencies
     areas = list(drafts)
+    planner.side_effect = [(DayAreaPlan(base_city='서울특별시', neighborhood=area),) for area in areas]
     llm.side_effect = list(drafts.values())
     courses = [
         (await build_course_graph(provider, history).ainvoke({'request': request}))['course']
@@ -159,9 +172,14 @@ async def test_completed_courses_feed_history_into_the_next_draft(diversity_depe
     for left, right in combinations(courses, 2):
         assert course_attractions(left).isdisjoint(course_attractions(right))
     entries = await history.recent_profiles(history_key(request))
-    assert {area for entry in entries for area in entry['areas']} == set(areas)
-    assert areas[0] in llm.await_args_list[1].args[2]
-    assert areas[1] in llm.await_args_list[2].args[2]
+    assert {area for entry in entries for area in entry['areas']} == {f'서울특별시 / {area}' for area in areas}
+    assert planner.await_args_list[1].kwargs['recent_areas'] == [f'서울특별시 / {areas[0]}']
+    assert planner.await_args_list[2].kwargs['recent_areas'] == [
+        f'서울특별시 / {areas[1]}', f'서울특별시 / {areas[0]}',
+    ]
+    for call, area in zip(llm.await_args_list, areas, strict=True):
+        assert call.kwargs['area_plan'][0].neighborhood == area
+        assert all(previous not in call.kwargs['feedback'] for previous in areas)
     assert all(call.args[0].name in places for call in provider.search.await_args_list)
     assert not any(key in json.dumps(course.model_dump()) for course in courses for key in ('planned_area', 'experiences', 'place_overlap'))
 
@@ -222,8 +240,8 @@ async def test_first_request_no_history_keeps_existing_calls_and_stream_contract
 
 
 @pytest.mark.asyncio
-async def test_history_core_attractions_exclude_coffee_dessert_and_meal_businesses(diversity_dependencies):
-    """Food-only changes cannot dilute the remembered museum/park core."""
+async def test_history_core_attractions_exclude_optional_visits(diversity_dependencies):
+    """Optional stops cannot dilute the remembered sightseeing core."""
     from uuid import UUID
 
     from app.agent.course_graph import build_course_graph
@@ -235,28 +253,28 @@ async def test_history_core_attractions_exclude_coffee_dessert_and_meal_business
     request, provider, history, llm, drafts, places, _ = diversity_dependencies
     base = drafts['광화문 북촌']
     core = {places[candidate.name].place.placeId for candidate in base.days[0].candidates if candidate.meal == 'none'}
-    for index, category in enumerate(('coffee_shop', 'tea_house', 'bakery', 'dessert_shop', 'dessert_restaurant', 'japanese_restaurant')):
+    for index, category in enumerate(('CAFE', 'FOOD', 'NIGHTLIFE')):
         request.userId = UUID(int=index + 1)
-        food = Candidate(name=f'별도 음식 후보-{category}', planned_area='음식점만 붙인 계획 라벨', experiences=['food'], stay_minutes=30)
-        places[food.name] = VerifiedPlace(PlaceSchema(placeId=f'places/food-{category}', placeName=food.name, category=category))
+        extra = Candidate(name=f'추가 후보-{category}', category=category, stay_minutes=30)
+        places[extra.name] = VerifiedPlace(PlaceSchema(placeId=f'places/extra-{category}', placeName=extra.name, category=category))
         draft = base.model_copy(deep=True)
-        draft.days[0].candidates.append(food)
+        draft.days[0].candidates.append(extra)
         llm.return_value = draft
         course = (await build_course_graph(provider, history).ainvoke({'request': request, 'attempt': 0}))['course']
-        assert f'places/food-{category}' in {stop.place.placeId for stop in course.itinerary.days[0].stops}
+        assert f'places/extra-{category}' in {stop.place.placeId for stop in course.itinerary.days[0].stops}
         remembered = (await history.recent_profiles(history_key(request)))[0]
         assert set(remembered['attraction_ids']) == core
-        assert remembered['areas'] == ['광화문 북촌']
+        assert remembered['areas'] == []
         # A completely different food list leaves the same core experience.
         scores = overlap_scores(core | {'new-food-a', 'new-food-b'}, core, [remembered])
         assert scores['place_overlap'] == .6 and scores['attraction_overlap'] == 1.
 
 
 def test_pool_ranking_prefers_all_novelty_targets_over_zero_core_overlap_alone():
-    """Compare novelty across attraction, place and area overlap."""
+    """Compare novelty across attraction and place overlap."""
     from app.agent.course_state import Candidate
     from app.agent.tools.verified_maps import VerifiedPlace
-    from app.services.course_diversity import overlap_scores, planning_overlap
+    from app.services.course_diversity import overlap_scores
     from app.services.course_planning import _diversity_rank
 
     old_ids = {'shared-core', 'old-core-2', 'old-core-3', 'old-lunch', 'old-dinner'}
@@ -267,15 +285,16 @@ def test_pool_ranking_prefers_all_novelty_targets_over_zero_core_overlap_alone()
         ('new-core-a', 'none'), ('old-lunch', 'lunch'), ('new-core-b', 'none'), ('old-dinner', 'dinner'),
         ('shared-core', 'none'), ('new-lunch', 'lunch'), ('new-dinner', 'dinner'),
     ]:
-        candidate = Candidate(name=identifier, meal=meal, planned_area='새 계획 권역', experiences=['culture' if meal == 'none' else 'food'], stay_minutes=45)
-        venue = VerifiedPlace(PlaceSchema(placeId=identifier, placeName=identifier, category='museum' if meal == 'none' else 'restaurant'))
+        category = 'CULTURE' if meal == 'none' else 'FOOD'
+        candidate = Candidate(name=identifier, meal=meal, category=category, stay_minutes=45)
+        venue = VerifiedPlace(PlaceSchema(placeId=identifier, placeName=identifier, category=category))
         pool[identifier] = (candidate, venue)
     lower_core_only = [pool[key] for key in ('new-core-a', 'old-lunch', 'new-core-b', 'old-dinner')]
     all_targets = [pool[key] for key in ('new-core-a', 'new-lunch', 'shared-core', 'new-core-b', 'new-dinner')]
-    for path in (lower_core_only, all_targets):
-        assert planning_overlap([candidate.planned_area for candidate, _ in path], recent, 'areas') <= .4
+
     def scores(path):
         return overlap_scores({venue.place.placeId for _, venue in path}, {venue.place.placeId for candidate, venue in path if candidate.meal == 'none'}, recent)
+
     assert scores(lower_core_only) == {'place_overlap': .5, 'attraction_overlap': 0.}
     assert scores(all_targets) == {'place_overlap': .2, 'attraction_overlap': 1 / 3}
     assert _diversity_rank(all_targets, recent) < _diversity_rank(lower_core_only, recent)

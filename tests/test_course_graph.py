@@ -59,11 +59,11 @@ def graph_dependencies(mocker, tmp_path):
         ) * request.tripCondition.totalDays,
     )
     candidates = [
-        Candidate(name='미술관', english_name='Museum', category='tourist_attraction', stay_minutes=60, reason='문화 체험'),
-        Candidate(name='점심식당', english_name='Lunch', category='restaurant', meal='lunch', stay_minutes=60, cost=15000, reason='현지 음식'),
-        Candidate(name='공원', english_name='Park', category='tourist_attraction', stay_minutes=60, reason='휴식'),
-        Candidate(name='저녁식당', english_name='Dinner', category='restaurant', meal='dinner', stay_minutes=60, cost=20000, reason='미식'),
-        Candidate(name='역사관', english_name='History Museum', category='tourist_attraction', stay_minutes=60, reason='역사 관람'),
+        Candidate(name='미술관', category='SPOT', stay_minutes=60, reason='문화 체험'),
+        Candidate(name='점심식당', category='FOOD', meal='lunch', stay_minutes=60, cost=15000, reason='현지 음식'),
+        Candidate(name='공원', category='SPOT', stay_minutes=60, reason='휴식'),
+        Candidate(name='저녁식당', category='FOOD', meal='dinner', stay_minutes=60, cost=20000, reason='미식'),
+        Candidate(name='역사관', category='SPOT', stay_minutes=60, reason='역사 관람'),
     ]
     no_intercity_travel = TransportEstimate(mode='none')
     draft = CourseDraft(title='서울 문화 미식', days=[DraftDay(
@@ -78,7 +78,7 @@ def graph_dependencies(mocker, tmp_path):
     places = {
         candidate.name: VerifiedPlace(place=PlaceSchema(
             placeId=f'places/verified-{index}', placeName=candidate.name,
-            category='restaurant' if candidate.meal != 'none' else 'tourist_attraction',
+            category=candidate.category,
         ))
         for index, candidate in enumerate(candidates)
     }
@@ -95,7 +95,9 @@ async def test_reviewed_place_copy_survives_graph_completion(
     """The graph writes selected final stops once, after all optional attachments."""
     from app.agent.course_graph import build_course_graph
 
-    provider, history, _, _, _ = graph_dependencies
+    provider, history, _, draft, places = graph_dependencies
+    museum = draft.days[0].candidates[0]
+    museum.display_name = '미술관 서울관'
 
     async def written(request, course, **kwargs):
         assert 25 < kwargs['timeout_seconds'] < 90
@@ -111,6 +113,10 @@ async def test_reviewed_place_copy_survives_graph_completion(
         'deadline': asyncio.get_running_loop().time() + 90,
     }))['course']
     writer.assert_awaited_once()
+    first = course.itinerary.days[0].stops[0]
+    assert first.place.placeName == museum.display_name
+    assert first.reason.startswith(museum.display_name) and first.memo.startswith(museum.display_name)
+    assert places[museum.name].place.placeName == museum.name
     for stop in course.itinerary.days[0].stops:
         assert stop.reason.endswith('검토된 추천 이유')
         assert stop.memo.endswith('검토된 방문 팁')
@@ -208,7 +214,7 @@ async def test_individual_place_error_preserves_complete_verified_peers(
     from app.agent.tools.verified_maps import MapsProviderError
 
     provider, history, llm, draft, places = graph_dependencies
-    draft.days[0].candidates.append(Candidate(name='조회불가명소', stay_minutes=60))
+    draft.days[0].candidates.append(Candidate(name='조회불가명소', category='SPOT', stay_minutes=60))
 
     def search(candidate, destination):
         if candidate.name == '조회불가명소':
@@ -347,7 +353,7 @@ async def test_same_museum_passes_actual_preference_evidence_to_writer(request_d
     from app.agent.course_graph import build_course_graph
 
     provider, history, llm, _, places = graph_dependencies
-    places['미술관'].place.category = 'museum'
+    places['미술관'].place.category = 'CULTURE'
     from app.services.course_place_copy import _sources
 
     captured = []
@@ -375,7 +381,7 @@ async def test_low_preference_scores_do_not_become_positive_reasons(request_data
     from app.agent.course_graph import build_course_graph
 
     provider, history, _, _, places = graph_dependencies
-    places['미술관'].place.category = 'museum'
+    places['미술관'].place.category = 'CULTURE'
     request_data.tasteProfile = preference_profile(travelPurpose__culturalExperience=low_score)
     result = await build_course_graph(provider, history).ainvoke({'request': request_data, 'attempt': 0})
     reason = result['course'].itinerary.days[0].stops[0].reason
@@ -389,13 +395,13 @@ async def test_course_discards_untrusted_prose_from_candidate_draft(request_data
 
     provider, history, _, draft, places = graph_dependencies
     request_data.tasteProfile = preference_profile(travelPurpose__culturalExperience=5, preferredLocationType__beachResort=5, foodPreference__dietaryRestriction=5)
-    places['미술관'].place.category = 'museum'
-    draft.days[0].candidates[0].category = 'museum'
+    places['미술관'].place.category = 'CULTURE'
+    draft.days[0].candidates[0].category = 'CULTURE'
     unsafe = '숨은 명소이며 알레르기 안전을 보장하는 유명한 사진 명소'
     discard_legacy_draft_copy(draft, unsafe)
     result = await build_course_graph(provider, history).ainvoke({'request': request_data, 'attempt': 0})
     course = result['course']
-    assert course.itinerary.days[0].stops[0].place.category == 'museum'
+    assert course.itinerary.days[0].stops[0].place.category == 'CULTURE'
     for text in [stop.reason for stop in course.itinerary.days[0].stops]:
         assert unsafe not in text
         assert not any(claim in text for claim in ['알레르기', '숨은 명소', '사진 명소', '해변'])
@@ -408,7 +414,7 @@ async def test_course_preserves_stay_duration_without_fabricating_arrival_times(
     provider, history, _, draft, places = graph_dependencies
     request_data.tasteProfile = preference_profile(travelPurpose__culturalExperience=4)
     original = places['미술관'].place
-    original.category = 'museum'
+    original.category = 'CULTURE'
     draft.days[0].candidates[0].stay_minutes = 75
     result = await build_course_graph(provider, history).ainvoke({'request': request_data, 'attempt': 0})
     stop = result['course'].itinerary.days[0].stops[0]
@@ -425,8 +431,8 @@ async def test_place_reasons_only_use_selected_verified_places(request_data, gra
 
     provider, history, _, draft, places = graph_dependencies
     request_data.tasteProfile = preference_profile(travelPurpose__culturalExperience=5, activityPreference__nightlife=5)
-    places['미술관'].place.category = 'museum'
-    draft.days[0].candidates.append(Candidate(name='탈락한 나이트클럽', category='night_club', reason='밤문화 선호를 위한 장소'))
+    places['미술관'].place.category = 'CULTURE'
+    draft.days[0].candidates.append(Candidate(name='탈락한 나이트클럽', category='NIGHTLIFE', reason='밤문화 선호를 위한 장소'))
     provider.search.side_effect = lambda candidate, destination: places.get(candidate.name)
     discard_legacy_draft_copy(draft, '탈락한 나이트클럽에서 밤문화를 즐기는 코스')
     result = await build_course_graph(provider, history).ainvoke({'request': request_data, 'attempt': 0})
@@ -455,9 +461,9 @@ async def test_same_type_visits_remain_empty_until_copy_writer_succeeds(request_
 
     provider, history, _, _, places = graph_dependencies
     request_data.tasteProfile = preference_profile(travelPurpose__culturalExperience=5)
-    places['미술관'].place.category = places['공원'].place.category = 'museum'
+    places['미술관'].place.category = places['공원'].place.category = 'CULTURE'
     course = (await build_course_graph(provider, history).ainvoke({'request': request_data, 'attempt': 0}))['course']
-    cultural_stops = [stop for stop in course.itinerary.days[0].stops if stop.place.category == 'museum']
+    cultural_stops = [stop for stop in course.itinerary.days[0].stops if stop.place.category == 'CULTURE']
     assert len(cultural_stops) == 2
     assert all(stop.reason == stop.memo == '' for stop in cultural_stops)
 
@@ -467,8 +473,8 @@ async def test_unverifiable_high_preferences_do_not_invent_venue_properties(requ
     from app.agent.course_graph import build_course_graph
 
     provider, history, _, _, places = graph_dependencies
-    places['미술관'].place.category = 'museum'
-    places['공원'].place.category = 'park'
+    places['미술관'].place.category = 'CULTURE'
+    places['공원'].place.category = 'NATURE'
     request_data.tasteProfile = preference_profile(
         activityPreference__photographyVideo=5,
         preferredLocationType__hiddenSpotPreferred=5,
@@ -683,8 +689,9 @@ async def test_transient_place_failure_is_retried_without_negative_cache(request
 
 
 @pytest.mark.asyncio
-async def test_regional_plan_scopes_same_name_lookups_and_survives_date_repair(request_data, mocker, tmp_path):
-    """Once-planned cities keep independent Maps results across dates and retries."""
+@pytest.mark.parametrize('regional', [True, False])
+async def test_area_plan_scopes_same_name_lookups_and_survives_date_repair(request_data, mocker, tmp_path, regional):
+    """Distinct cities or neighborhoods keep separate Maps results during repairs."""
     import json
     from collections import Counter
 
@@ -698,27 +705,28 @@ async def test_regional_plan_scopes_same_name_lookups_and_survives_date_repair(r
 
     trip = request_data.tripCondition
     trip.destinationCountry = '미국'
-    trip.destinationCity = '인디애나'
+    trip.destinationCity = '인디애나' if regional else '인디애나폴리스'
     trip.totalDays = 2
     plan = (
         DayAreaPlan(base_city='인디애나폴리스', neighborhood='다운타운'),
-        DayAreaPlan(base_city='라피엣', neighborhood='다운타운'),
+        DayAreaPlan(base_city='라피엣', neighborhood='다운타운') if regional
+        else DayAreaPlan(base_city='인디애나폴리스', neighborhood='브로드리플'),
     )
     planner = mocker.patch('app.agent.course_nodes.plan_course_areas', return_value=plan)
     attempted_dates = []
 
     def day(index, *, needs_lunch=False):
         candidates = [
-            Candidate(name='시립미술관', category='museum'),
-            Candidate(name=f'공원 {index}', category='park'),
-            Candidate(name=f'역사관 {index}', category='museum'),
-            Candidate(name=f'저녁식당 {index}', category='restaurant', meal='dinner'),
+            Candidate(name='시립미술관', category='CULTURE'),
+            Candidate(name=f'공원 {index}', category='NATURE'),
+            Candidate(name=f'역사관 {index}', category='CULTURE'),
+            Candidate(name=f'저녁식당 {index}', category='FOOD', meal='dinner'),
         ]
         if not needs_lunch:
-            candidates.append(Candidate(name=f'점심식당 {index}', category='restaurant', meal='lunch'))
+            candidates.append(Candidate(name=f'점심식당 {index}', category='FOOD', meal='lunch'))
         return DraftDay(candidates=candidates)
 
-    async def draft(request, recent_ids, feedback, *, area_plan, pending_days, existing_days, **kwargs):
+    async def draft(request, *, feedback, area_plan, pending_days, existing_days, **kwargs):
         assert planner.await_count == 1
         assert area_plan == plan
         attempted_dates.append(tuple(pending_days))
@@ -726,7 +734,7 @@ async def test_regional_plan_scopes_same_name_lookups_and_survives_date_repair(r
             days = [day(0), day(1, needs_lunch=True)]
         else:
             assert pending_days == [1] and set(existing_days) == {0}
-            lunch = Candidate(name='점심식당 1', category='restaurant', meal='lunch')
+            lunch = Candidate(name='점심식당 1', category='FOOD', meal='lunch')
             days = [existing_days[0], DraftDay(candidates=[lunch])]
         return CourseDraft(title='인디애나 여행', days=days)
 
@@ -738,10 +746,10 @@ async def test_regional_plan_scopes_same_name_lookups_and_survives_date_repair(r
     def search(outgoing):
         assert outgoing.url.path == '/v1/places:searchText'
         assert outgoing.headers['X-Goog-FieldMask'] == 'places.id'
-        name, city, region, country = json.loads(outgoing.content)['textQuery'].split(', ')
-        assert region == '인디애나' and country == '미국'
-        assert city in {day.base_city for day in plan}
-        key = (name, city)
+        name, neighborhood, city, *rest = json.loads(outgoing.content)['textQuery'].split(', ')
+        assert rest == (['인디애나', '미국'] if regional else ['미국'])
+        assert (city, neighborhood) in {(day.base_city, day.neighborhood) for day in plan}
+        key = (name, city, neighborhood)
         observed[key] += 1
         identifier = ids.setdefault(key, f'venue-{len(ids)}')
         return httpx.Response(200, json={'places': [{'id': identifier}]})
@@ -756,36 +764,33 @@ async def test_regional_plan_scopes_same_name_lookups_and_survives_date_repair(r
     planner.assert_awaited_once()
     assert attempted_dates == [(0, 1), (1,)]
     assert state['area_plan'] == plan
-    assert state['course'].destinationCity == '인디애나'
+    assert state['course'].destinationCity == trip.destinationCity
     assert len(observed) == 10 and set(observed.values()) == {1}
     for assigned, current in zip(plan, state['course'].itinerary.days, strict=True):
         assert len(current.stops) == 5
         museums = [stop.place for stop in current.stops if stop.place.placeName == '시립미술관']
         assert len(museums) == 1
-        assert museums[0].placeId == ids[('시립미술관', assigned.base_city)]
+        assert museums[0].placeId == ids[('시립미술관', assigned.base_city, assigned.neighborhood)]
 
 
 @pytest.mark.asyncio
 async def test_supplement_can_correct_the_category_of_a_rejected_name(request_data, graph_dependencies):
     from app.agent.course_graph import build_course_graph
-    from app.agent.course_state import DraftDay
+    from app.agent.course_state import CourseDraft, DraftDay
 
     provider, history, llm, draft, places = graph_dependencies
     lunch = draft.days[0].candidates[1]
-    misclassified = lunch.model_copy(update={'category': 'cafe'})
-    draft.days[0].candidates[1] = misclassified
-    llm.side_effect = [draft, draft.model_copy(update={'days': [DraftDay(candidates=[lunch])]})]
-
-    def search(candidate, destination):
-        if candidate.category == 'cafe':
-            raise ValueError('Unsupported course visit category')
-        return places[candidate.name]
-
-    provider.search.side_effect = search
+    raw = draft.model_dump()
+    raw['days'][0]['candidates'][1]['category'] = 'CAFE'
+    llm.side_effect = [
+        CourseDraft.model_validate(raw), draft.model_copy(update={'days': [DraftDay(candidates=[lunch])]}),
+    ]
     result = await build_course_graph(provider, history).ainvoke({'request': request_data})
     stops = result['course'].itinerary.days[0].stops
     assert {stop.place.placeId for stop in stops} == {place.place.placeId for place in places.values()}
     assert llm.await_count == 2
+    assert '점심 식당 1곳 부족' in llm.await_args.kwargs['day_feedback'][0]
+    assert [call.args[0] for call in provider.search.await_args_list if call.args[0].name == lunch.name] == [lunch]
 
 
 @pytest.mark.asyncio
@@ -794,7 +799,7 @@ async def test_slow_optional_text_search_keeps_completed_lookup_results(request_
     from app.agent.course_state import Candidate
 
     provider, history, llm, draft, places = graph_dependencies
-    draft.days[0].candidates.append(Candidate(name='늦은 추가 후보'))
+    draft.days[0].candidates.append(Candidate(name='늦은 추가 후보', category='SPOT'))
     stopped = asyncio.Event()
 
     async def search(candidate, destination):
@@ -943,7 +948,7 @@ async def test_missing_named_dinner_uses_verified_llm_named_replacement(request_
     from app.agent.tools.verified_maps import VerifiedPlace
 
     provider, history, llm, draft, places = graph_dependencies
-    named = Candidate(name='대안 식당', meal='dinner', stay_minutes=45, cost=17500)
+    named = Candidate(name='대안 식당', category='FOOD', meal='dinner', stay_minutes=45, cost=17500)
     places[named.name] = VerifiedPlace(places['저녁식당'].place.model_copy(update={'placeId': 'places/named-restaurant', 'placeName': named.name}))
     repaired = draft.model_copy(deep=True)
     repaired.days[0].candidates = [named if candidate.meal == 'dinner' else candidate for candidate in repaired.days[0].candidates]
@@ -975,7 +980,7 @@ async def test_missing_named_meal_recovery_is_bounded_without_inventing_a_venue(
     draft.days[0].candidates = [candidate for candidate in draft.days[0].candidates if candidate.meal != 'dinner']
     with pytest.raises(ValueError):
         await build_course_graph(provider, history).ainvoke({'request': request_data, 'attempt': 0})
-    assert llm.await_count == 5
+    assert llm.await_count == 3
 
 
 @pytest.mark.asyncio

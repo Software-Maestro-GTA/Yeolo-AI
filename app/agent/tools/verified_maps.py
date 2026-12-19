@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol, Self
 
 import httpx
@@ -15,13 +15,15 @@ from app.core.config import settings
 from app.schemas.course import PlaceSchema
 from app.schemas.course_anchors import AirportCandidate
 from app.services.course_diversity import normalize_place_name
-from app.services.display_language import is_korean_text
+from app.services.display_language import place_display_name
 from app.services.maps_cost import MapsCostMetrics, classify_maps_sku
+from app.services.place_categories import CANDIDATE_CATEGORIES
 
 PLACE_SEARCH_URL = 'https://places.googleapis.com/v1/places:searchText'
 PLACE_SEARCH_MASK = 'places.id'
 MAX_SEARCH_IDS = 5
 _PLACE_ID = re.compile(r'[A-Za-z0-9_-]+')
+_CAFE_NAME = re.compile(r'\b(?:caf[eé]|coffee)\b|카페|커피|カフェ|コーヒー|珈琲|喫茶|咖啡', re.IGNORECASE)
 logger = logging.getLogger(__name__)
 
 
@@ -50,11 +52,12 @@ class MapsProviderError(ValueError):
 
 @dataclass(frozen=True)
 class Destination:
-    """BE destination names and optional regional search context."""
+    """Destination scope with a planned neighborhood hint for ordinary visits."""
 
     country_name: str
     city_name: str = ''
     search_region_name: str = ''
+    neighborhood: str = ''
 
 
 class InternalPlaceSchema(PlaceSchema):
@@ -69,13 +72,17 @@ class VerifiedPlace:
 
     place: PlaceSchema
 
+    def for_candidate(self, candidate: _NamedPlace) -> Self:
+        """Apply the selected proposal's label without changing the cached ID match."""
+        label = place_display_name(candidate.name, candidate.display_name)
+        if label == self.place.placeName:
+            return self
+        return replace(self, place=self.place.model_copy(update={'placeName': label}))
+
 
 class _NamedPlace(Protocol):
     @property
     def name(self) -> str: ...
-
-    @property
-    def english_name(self) -> str: ...
 
     @property
     def display_name(self) -> str: ...
@@ -93,81 +100,26 @@ def _clean_query(value: str) -> str:
     return ' '.join(unicodedata.normalize('NFKC', value).split())
 
 
-def _geographic_area(types: list[str]) -> bool:
-    """Reject area centroids and address/road records as individual visit venues."""
-    excluded = {'neighborhood', 'locality', 'postal_town', 'colloquial_area', 'country', 'continent', 'political', 'route', 'intersection', 'geocode', 'street_address', 'plus_code'}
-    return any(kind in excluded or kind.startswith(('sublocality', 'administrative_area', 'postal_code')) for kind in types)
-
-
 def meal_category_supported(category: str, meal: str) -> bool:
-    """Require a concrete meal-serving business, consistently across all stages.
+    """Check whether a visit code can fill the proposed meal slot.
 
-    A market, generic food tag, or dessert venue does not establish lunch/dinner
-    service. Restricted meal categories cannot be promoted by generic food tags.
+    Args:
+        category: Category proposed for an ordinary visit.
+        meal: Breakfast, lunch, dinner or no meal.
+    Returns:
+        Whether the pair is allowed before searching for an ID. This does not
+        establish a venue's menu or opening hours.
     """
     if meal == 'none':
-        return True
-    if category == 'breakfast_restaurant':
-        return meal == 'breakfast'
-    if category == 'dessert_restaurant':
-        return False
-    if category == 'brunch_restaurant':
-        return meal in {'breakfast', 'lunch'}
-    if category in {'restaurant', 'food_court', 'meal_takeaway', 'noodle_shop', 'sandwich_shop'} or category.endswith('_restaurant'):
-        return True
-    return meal == 'breakfast' and category in {'cafe', 'coffee_shop', 'bakery'}
-
-
-def _transit_node(types: list[str]) -> bool:
-    """A transport access point cannot stand in for a similarly named attraction."""
-    excluded = {'bus_stop', 'bus_station', 'train_station', 'subway_station', 'transit_station', 'light_rail_station', 'transit_depot', 'ferry_terminal', 'taxi_stand', 'airport', 'international_airport', 'regional_airport', 'heliport'}
-    return any(kind in excluded for kind in types)
-
-
-def individual_place_category_supported(category: str) -> bool:
-    """Reject geographic records and transport access points at adapter boundaries."""
-    return not (_geographic_area([category]) or _transit_node([category]))
-
-
-TOURISM_CATEGORIES = frozenset({
-    'museum', 'art_gallery', 'cultural_center', 'historical_landmark', 'historical_place', 'monument',
-    'heritage_museum', 'history_museum', 'buddhist_temple', 'shinto_shrine', 'hindu_temple', 'mosque',
-    'church', 'synagogue', 'library', 'park', 'national_park', 'state_park', 'nature_preserve',
-    'botanical_garden', 'garden', 'hiking_area', 'beach', 'wildlife_park', 'aquarium', 'zoo',
-    'planetarium', 'observation_deck', 'tourist_attraction', 'amusement_park', 'theme_park', 'water_park',
-    'shopping_mall', 'department_store', 'shopping_center', 'clothing_store', 'book_store',
-    'gift_shop', 'souvenir_store', 'market', 'spa', 'wellness_center', 'massage', 'sauna', 'yoga_studio',
-    'night_club', 'bar', 'pub', 'wine_bar', 'dance_club', 'convention_center',
-    'sports_complex', 'stadium', 'bowling_alley', 'golf_course', 'ski_resort',
-    'performing_arts_theater', 'movie_theater',
-})
+        return category in CANDIDATE_CATEGORIES
+    if meal == 'breakfast':
+        return category in {'FOOD', 'CAFE'}
+    return category == 'FOOD' and meal in {'lunch', 'dinner'}
 
 
 def tourism_category_supported(category: str) -> bool:
-    """Admit concrete provider categories that can serve as sightseeing visits."""
-    return category in TOURISM_CATEGORIES
-
-
-def individual_travel_category_supported(category: str) -> bool:
-    """Require an actual sightseeing, meal or refreshment venue category.
-
-    Args:
-        category: Concrete type selected from an Essentials provider response.
-
-    Returns:
-        Whether the supplied category supports a course visit. Generic tags and
-        unrelated businesses cannot consume a named candidate's first search hit.
-    """
-    refreshment_categories = {
-        'cafe', 'coffee_shop', 'tea_house', 'bakery', 'dessert_shop',
-        'dessert_restaurant', 'ice_cream_shop', 'chocolate_shop', 'pastry_shop',
-    }
-    return (
-        tourism_category_supported(category)
-        or meal_category_supported(category, 'breakfast')
-        or meal_category_supported(category, 'lunch')
-        or category in refreshment_categories
-    )
+    """Return whether a visit counts toward the required sightseeing stops."""
+    return category in {'SPOT', 'CULTURE', 'NATURE', 'ACTIVITY'}
 
 
 class VerifiedMapsProvider:
@@ -205,9 +157,13 @@ class VerifiedMapsProvider:
         if self.owns_client:
             await self.client.aclose()
 
-    async def _search_ids(self, query: str, *, language: str) -> tuple[str, ...]:
+    async def _search_ids(
+        self, query: str, *, language: str, included_type: str | None = None,
+    ) -> tuple[str, ...]:
         """Send only the IDs field mask and retry a transient failure once."""
         body = {'textQuery': query, 'languageCode': language, 'pageSize': MAX_SEARCH_IDS}
+        if included_type:
+            body.update(includedType=included_type, strictTypeFiltering=True)
         headers = {'X-Goog-Api-Key': self.api_key, 'X-Goog-FieldMask': PLACE_SEARCH_MASK}
         options = {'headers': headers, 'json': body}
         sku = classify_maps_sku('POST', PLACE_SEARCH_URL, options)
@@ -285,25 +241,30 @@ class VerifiedMapsProvider:
         return Destination(country_name=_clean_query(country), city_name=_clean_query(city))
 
     async def search(self, candidate: _VisitProposal, destination: Destination) -> VerifiedPlace:
-        """Resolve the leading ID for a venue proposal scoped to the destination.
+        """Resolve a visit, requiring the same leading ID for distinct food and café labels.
 
         Args:
-            candidate: Proposed name, optional alias, and visit classification.
+            candidate: Search name, display label and visit classification.
             destination: Destination context supplied for query disambiguation.
 
         Returns:
             Matched ID with the proposal's display and planning fields.
 
         Raises:
-            ValueError: Candidate category is unsuitable or names do not match.
-            MapsProviderError: Provider outage, authorization or response failure.
+            ValueError: The category is unsuitable or the search name is empty.
+            MapsProviderError: Missing or conflicting IDs, or a provider request failure.
         """
-        category = _clean_query(candidate.category).lower().replace(' ', '_')
-        if category == 'attraction':
-            category = 'tourist_attraction'
-        if not individual_travel_category_supported(category) or not meal_category_supported(category, candidate.meal):
+        if not meal_category_supported(candidate.category, candidate.meal):
             raise ValueError('Unsupported course visit category')
-        return await self._search_place(candidate, destination, category)
+        included_type = None
+        if candidate.category == 'FOOD' and candidate.meal in {'lunch', 'dinner'}:
+            included_type = 'restaurant'
+        elif candidate.category == 'CAFE':
+            # The app category also includes bakeries and dessert shops.
+            label = place_display_name(candidate.name, candidate.display_name)
+            if _CAFE_NAME.search(_clean_query(f'{candidate.name} {label}')):
+                included_type = 'cafe'
+        return await self._search_place(candidate, destination, candidate.category, included_type=included_type)
 
     async def search_lodging(self, candidate: _NamedPlace, destination: Destination) -> VerifiedPlace:
         """Resolve a named lodging ID in the destination search context."""
@@ -313,30 +274,40 @@ class VerifiedMapsProvider:
 
     async def _search_place(
         self, candidate: _NamedPlace, destination: Destination, category: str,
+        *, included_type: str | None = None,
     ) -> VerifiedPlace:
         name = _clean_query(candidate.name)
-        if not normalize_place_name(name):
+        name_key = normalize_place_name(name)
+        if not name_key:
             raise ValueError('Place name is blank')
-        country = destination.country_name
-        context = (
+        scope = (
+            _clean_query(destination.neighborhood) if category != 'lodging' else '',
             _clean_query(destination.city_name),
             _clean_query(destination.search_region_name),
-            _clean_query(country),
+            _clean_query(destination.country_name),
         )
-        alias = _clean_query(candidate.english_name)
-        names = [(name, self.language)]
-        if alias and normalize_place_name(alias) != normalize_place_name(name):
-            names.append((alias, 'en'))
-        queries = [(', '.join(part for part in (label, *context) if part), language)
-                   for label, language in names]
-        results = await self._lookup(queries)
-        if not results[0] or any(not ids or ids[0] != results[0][0] for ids in results[1:]):
-            raise ValueError('Place names do not resolve to the same leading Google Maps ID')
-        return self._matched_place(results[0][0], name, category, candidate.display_name)
 
-    async def _lookup(self, queries: list[tuple[str, str]]) -> list[tuple[str, ...]]:
+        def query(term: str) -> str:
+            return ', '.join(part for part in (term, *scope) if part)
+
+        label = _clean_query(place_display_name(name, candidate.display_name))
+        if category in {'FOOD', 'CAFE'} and normalize_place_name(label) not in {'', name_key}:
+            ids, display_ids = await self._lookup([
+                (query(name), self.language), (query(label), self.language),
+            ], included_type=included_type)
+            if ids[:1] != display_ids[:1]:
+                raise MapsProviderError('not_found')
+        else:
+            ids = await self._search_ids(query(name), language=self.language, included_type=included_type)
+        if not ids:
+            raise MapsProviderError('not_found')
+        return self._matched_place(ids[0], name, category, candidate.display_name)
+
+    async def _lookup(
+        self, queries: list[tuple[str, str]], *, included_type: str | None = None,
+    ) -> list[tuple[str, ...]]:
         """Run related searches concurrently while retaining error categories."""
-        tasks = [asyncio.create_task(self._search_ids(query, language=language))
+        tasks = [asyncio.create_task(self._search_ids(query, language=language, included_type=included_type))
                  for query, language in queries]
         try:
             results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -355,27 +326,27 @@ class VerifiedMapsProvider:
             else:
                 matches.append(result)
         if failures:
-            raise min(failures, key=lambda failure: failure.transient)
+            # Global request errors must surface even if the other name produced a bad ID.
+            raise min(failures, key=lambda failure: (
+                failure.kind not in {'unauthorized', 'invalid'}, failure.transient,
+            ))
         return matches
 
     @staticmethod
     def _matched_place(
         identifier: str, name: str, category: str, display_name: str,
     ) -> VerifiedPlace:
-        label = _clean_query(display_name)
-        if len(label) > 160 or not is_korean_text(label):
-            label = name
         return VerifiedPlace(InternalPlaceSchema(
-            placeId=identifier, placeName=label, category=category,
+            placeId=identifier, placeName=place_display_name(name, display_name), category=category,
         ))
 
     async def search_airport_candidate(
         self, candidate: AirportCandidate, destination: Destination,
     ) -> VerifiedPlace | None:
-        """Match a proposed name or alias to its leading IATA search result.
+        """Require the airport name and IATA searches to agree on the leading ID.
 
         Args:
-            candidate: Proposed airport names and IATA code.
+            candidate: Airport search name, display label and IATA code.
             destination: Country and local context for disambiguation.
         Returns:
             The identified airport, or None if the searches disagree.
@@ -387,7 +358,6 @@ class VerifiedMapsProvider:
                           if (part := _clean_query(value)))
         code = candidate.iata_code
         name = _clean_query(candidate.name)
-        alias = _clean_query(candidate.english_name)
         name_ids, code_ids = await self._lookup([
             (f'{name}, {scope}', self.language), (f'{code} airport, {country}', 'en'),
         ])
@@ -395,9 +365,5 @@ class VerifiedMapsProvider:
             return None
         if name_ids and name_ids[0] == code_ids[0]:
             return self._matched_place(code_ids[0], name, 'airport', candidate.display_name)
-        if alias and normalize_place_name(alias) != normalize_place_name(name):
-            alias_ids = await self._search_ids(f'{alias}, {scope}', language='en')
-            if alias_ids and alias_ids[0] == code_ids[0]:
-                return self._matched_place(code_ids[0], alias, 'airport', candidate.display_name)
         logger.info('Course airport ID did not match the airport name and code: iata=%s', code)
         return None

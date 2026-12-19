@@ -55,10 +55,10 @@ def add_deferred_places(draft, places):
         if candidate.meal == 'none':
             candidate.stay_minutes = 30
     for index in range(4):
-        candidate = Candidate(name=f'추가명소{index + 1}', stay_minutes=30)
+        candidate = Candidate(name=f'추가명소{index + 1}', category='CULTURE', stay_minutes=30)
         draft.days[0].candidates.append(candidate)
         places[candidate.name] = VerifiedPlace(InternalPlaceSchema(
-            placeId=f'places/extra-{index}', placeName=candidate.name, category='museum',
+            placeId=f'places/extra-{index}', placeName=candidate.name, category='CULTURE',
         ))
 
 
@@ -120,7 +120,7 @@ async def test_nine_candidates_are_looked_up_at_most_once(
 async def test_travel_estimates_affect_the_budget_rank_of_verified_visits(
     request_data, graph_dependencies,
 ):
-    """Use only generated travel amounts to choose between local price tiers."""
+    """Subtract transport costs before comparing available lunch estimates."""
     provider, history, llm, draft, places = graph_dependencies
     use_overseas_destination(request_data, provider)
     request_data.tripCondition.budget = 140_000
@@ -130,17 +130,17 @@ async def test_travel_estimates_affect_the_budget_rank_of_verified_visits(
         departure_transport=TransportEstimate(mode='ground', cost_krw=53_000),
     )
     lunch = day.candidates[1]
-    local_lunch = lunch.model_copy(update={'name': '현지 실속 점심', 'cost': 8_000, 'budget_tier': 'economy'})
+    local_lunch = lunch.model_copy(update={'name': '현지 실속 점심', 'cost': 8_000})
     day.candidates.append(local_lunch)
     places[local_lunch.name] = VerifiedPlace(InternalPlaceSchema(
-        placeId='local-lunch', placeName=local_lunch.name, category='restaurant',
+        placeId='local-lunch', placeName=local_lunch.name, category='FOOD',
     ))
 
     result = await build_course_graph(provider, history).ainvoke({'request': request_data, 'attempt': 0})
 
     course = result['course']
-    assert '도쿄' in llm.await_args.args[2]
-    assert '현지' in llm.await_args.args[2]
+    assert '도쿄' in llm.await_args.kwargs['feedback']
+    assert '현지' in llm.await_args.kwargs['feedback']
     assert any(stop.place.placeId == 'local-lunch' for stop in course.itinerary.days[0].stops)
     assert course.totalCost == 138_000
 
