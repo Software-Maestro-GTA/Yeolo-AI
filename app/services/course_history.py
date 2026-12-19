@@ -14,6 +14,8 @@ from app.schemas.course import CourseRequestSchema
 from app.services.course_diversity import clean_metadata, overlap_scores
 
 logger = logging.getLogger(__name__)
+DEFAULT_TTL_SECONDS = 14 * 24 * 60 * 60
+DEFAULT_MAX_ENTRIES = 5
 
 
 def _history_entry(serialized_ids: str, serialized_metadata: str | None) -> dict | None:
@@ -59,7 +61,12 @@ class CourseHistory:
         max_entries: Maximum remembered courses per user/destination.
     """
 
-    def __init__(self, path: str | Path | None = None, ttl_seconds: int = 2592000, max_entries: int = 20) -> None:
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        ttl_seconds: int = DEFAULT_TTL_SECONDS,
+        max_entries: int = DEFAULT_MAX_ENTRIES,
+    ) -> None:
         self.path = Path(path or settings.COURSE_HISTORY_PATH)
         self.ttl_seconds = ttl_seconds
         self.max_entries = max_entries
@@ -102,15 +109,40 @@ class CourseHistory:
         """
         await asyncio.to_thread(self._ensure_available)
 
+    def _trim_destination(self, connection: sqlite3.Connection, key: str) -> int:
+        """Drop surplus courses for this user and destination, newest insertion first on ties."""
+        return connection.execute(
+            'DELETE FROM courses WHERE rowid IN ('
+            'SELECT rowid FROM courses WHERE user_key = ? ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET ?)',
+            (key, self.max_entries),
+        ).rowcount
+
+    @staticmethod
+    def _prune_metadata(connection: sqlite3.Connection) -> None:
+        """Remove plans for expired or evicted courses within the same transaction."""
+        connection.execute(
+            'DELETE FROM course_plans WHERE NOT EXISTS ('
+            'SELECT 1 FROM courses WHERE courses.user_key = course_plans.user_key '
+            'AND courses.signature = course_plans.signature)'
+        )
+
     def _operate(self, key: str, ids: set[str] | None, metadata: dict | None = None, max_overlap: float | None = None, profiles: bool = False) -> list | bool:
         connection = self._connect()
         try:
             connection.execute('BEGIN IMMEDIATE')
-            connection.execute('DELETE FROM courses WHERE created < ?', (time.time() - self.ttl_seconds,))
-            def prune_metadata() -> None:
-                connection.execute('DELETE FROM course_plans WHERE NOT EXISTS (SELECT 1 FROM courses WHERE courses.user_key = course_plans.user_key AND courses.signature = course_plans.signature)')
+            now = time.time()
+            expired = connection.execute('DELETE FROM courses WHERE created <= ?', (now - self.ttl_seconds,)).rowcount
+            # Apply a reduced retention limit to legacy rows before comparing or reusing signatures.
+            surplus = self._trim_destination(connection, key)
+            if expired or surplus:
+                self._prune_metadata(connection)
 
-            rows = connection.execute('SELECT c.ids, p.metadata FROM courses c LEFT JOIN course_plans p ON c.user_key = p.user_key AND c.signature = p.signature WHERE c.user_key = ? ORDER BY c.created DESC LIMIT ?', (key, self.max_entries)).fetchall()
+            rows = connection.execute(
+                'SELECT c.ids, p.metadata FROM courses c LEFT JOIN course_plans p '
+                'ON c.user_key = p.user_key AND c.signature = p.signature '
+                'WHERE c.user_key = ? ORDER BY c.created DESC, c.rowid DESC',
+                (key,),
+            ).fetchall()
             entries = [entry for row in rows if (entry := _history_entry(*row)) is not None]
             if ids is None:
                 result = entries if profiles else [set(item['place_ids']) for item in entries]
@@ -124,13 +156,18 @@ class CourseHistory:
                 if max_overlap is not None and max(scores.values()) > max_overlap:
                     result = False
                 else:
-                    cursor = connection.execute('INSERT OR IGNORE INTO courses VALUES (?, ?, ?, ?)', (key, signature, serialized, time.time()))
+                    cursor = connection.execute('INSERT OR IGNORE INTO courses VALUES (?, ?, ?, ?)', (key, signature, serialized, now))
                     result = cursor.rowcount == 1
                     if result and metadata is not None:
                         connection.execute('INSERT INTO course_plans VALUES (?, ?, ?)', (key, signature, json.dumps(safe_metadata, separators=(',', ':'))))
-                connection.execute('DELETE FROM courses WHERE user_key = ? AND signature NOT IN (SELECT signature FROM courses WHERE user_key = ? ORDER BY created DESC LIMIT ?)', (key, key, self.max_entries))
-                connection.execute('DELETE FROM courses WHERE rowid NOT IN (SELECT rowid FROM courses ORDER BY created DESC LIMIT 10000)')
-            prune_metadata()
+                if result:
+                    surplus = self._trim_destination(connection, key)
+                    evicted = connection.execute(
+                        'DELETE FROM courses WHERE rowid IN ('
+                        'SELECT rowid FROM courses ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET 10000)'
+                    ).rowcount
+                    if surplus or evicted:
+                        self._prune_metadata(connection)
             connection.commit()
             return result
         finally:

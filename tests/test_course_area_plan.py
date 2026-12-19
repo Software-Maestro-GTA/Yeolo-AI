@@ -91,7 +91,7 @@ async def test_every_destination_uses_one_bounded_structured_request_or_falls_ba
     request = requests[0]
     assert request.headers['x-abto-feature-id'] == 'course.candidates.generate'
     assert request.headers['x-abto-device-id'] == str(planning_request.userId)
-    assert request.extensions['timeout']['read'] == 5.0
+    assert request.extensions['timeout']['read'] == 10.0
     body = json.loads(request.content)
     assert body['model'] == settings.COURSE_GEMINI_MODEL_NAME
     assert body['max_completion_tokens'] == 800

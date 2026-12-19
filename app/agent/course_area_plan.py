@@ -17,7 +17,8 @@ from app.schemas.course import CourseRequestSchema
 from app.services.course_diversity import normalize_place_name
 
 logger = logging.getLogger(__name__)
-_PLANNING_TIMEOUT_SECONDS = 5.0
+MAX_RECENT_AREAS = 5
+_PLANNING_TIMEOUT_SECONDS = 10.0
 # Leave time to start a normal daily draft and finalize its verified results.
 _DRAFT_RESERVE_SECONDS = 12.0
 _MIN_PLANNING_SECONDS = 2.0
@@ -27,7 +28,7 @@ _AREA_PROMPT = ChatPromptTemplate.from_messages([
     목적지가 도시라면 scope를 city로 정하고 모든 날짜에 요청 도시를 거점으로 사용하세요. 주나 도처럼 여러 도시를 포함하는 광역 목적지가 명확할 때만 scope를 region으로 정하고, 그 안에 있는 실제 도시를 거점으로 선택하세요. 같은 거점 도시의 일정은 연달아 배치하세요.
     하루에 명소·식당을 가까이에서 찾을 수 있는 실제 동네나 인접한 생활권을 선택하세요. 한국어 통용명이 있으면 우선하고, 없으면 현지 이름을 유지하세요.
     첫날과 마지막 날에는 여행지 진입·출발을 고려하고, 인접한 동네를 연이어 배치해 불필요한 왕복과 숙소 이동을 줄이세요.
-    취향과 계절에 맞는 방문지가 많은 동네를 고르세요. 비슷한 선택지 중에는 최근 방문 동네와 다른 곳을 우선하세요. 일정에 맞으면 한 동네를 여러 날 사용해도 됩니다.
+    취향과 계절에 맞는 방문지가 많은 동네를 고르세요. 비슷한 선택지 중에는 최근 추천한 동네(recent_areas)와 다른 곳을 우선하세요. 일정에 맞으면 한 동네를 여러 날 사용해도 됩니다.
     목적지 밖의 도시나 임의의 방위 구획을 만들지 마세요. 개별 장소, 주소, 좌표, 장소 ID, 이동 시간, 비용은 작성하지 마세요.'''),
     ('human', '{context}'),
 ])
@@ -99,7 +100,7 @@ async def plan_course_areas(
         'start_date': trip.startDate,
         'total_days': trip.totalDays,
         'preferences': request.tasteProfile.model_dump(mode='json') if request.tasteProfile is not None else request.mbti,
-        'recent_areas': recent_areas[:24],
+        'recent_areas': recent_areas[:MAX_RECENT_AREAS],
     }, ensure_ascii=False)
     try:
         async with asyncio.timeout(remaining), AsyncExitStack() as clients:
