@@ -246,6 +246,18 @@ def _partial_day(
 ) -> list[Visit]:
     """Keep available required slots when a date still needs replacements."""
     missing = _missing_roles(retained)
+    source = [*retained, *available]
+    # A missing sight must not let the first lunch take the only dinner ID.
+    meals = [
+        [v for v in available if _role(v) == role and _visit_id(v) not in used]
+        for role in ("lunch", "dinner") if role in missing
+    ]
+    for pair in product(*meals):
+        if len({_visit_id(v) for v in pair}) == len(pair):
+            retained.extend(pair)
+            used.update(_visit_id(v) for v in pair)
+            missing = _missing_roles(retained)
+            break
     for candidate in available:
         role = _role(candidate)
         identifier = _visit_id(candidate)
@@ -253,7 +265,12 @@ def _partial_day(
             retained.append(candidate)
             used.add(identifier)
             missing[role] -= 1
-    return retained
+    return _ordered_visits(source, retained)
+
+
+def _meal_names(candidate: Candidate) -> set[str]:
+    """Identify repeated restaurant proposals across transliterations and spacing changes."""
+    return {normalize_place_name(text) for text in (candidate.name, candidate.display_name)} - {""}
 
 
 class CourseGraphNodes:
@@ -331,6 +348,13 @@ class CourseGraphNodes:
         if deadline is not None:
             deadline -= FINALIZATION_RESERVE_SECONDS
         kwargs = {}
+        # A day that failed before returning any draft still needs its first proposal.
+        meal_refills = {
+            index for index in pending
+            if index in state["drafts"] and {"lunch", "dinner"}.intersection(_missing_roles(selected.get(index, [])))
+        }
+        if meal_refills:
+            kwargs["meal_refill_days"] = meal_refills
         if state["attempt"]:
             used_ids = {_visit_id(visit) for visits in selected.values() for visit in visits}
             kwargs["day_feedback"] = {
@@ -393,9 +417,20 @@ class CourseGraphNodes:
             anchors[index] = new_days[index].anchor_candidates
             travel_estimates[index] = new_days[index].travel_estimate
             scope = _day_destination(state, index)
+            # Keep transient lookup failures eligible. Only discard names that
+            # already failed a definitive search in this day's scope.
+            rejected_names = {
+                name
+                for old in drafts.get(index, [])
+                if old.meal in {"lunch", "dinner"}
+                and (key := _scoped_query_key(old, scope)) in state["place_cache"]
+                and state["place_cache"][key] is None
+                for name in _meal_names(old)
+            }
             proposals = {
                 _scoped_query_key(candidate, scope): candidate
                 for candidate in new_days[index].candidates
+                if candidate.meal not in {"lunch", "dinner"} or not rejected_names.intersection(_meal_names(candidate))
             }
             retry_slots = _missing_roles(selected.get(index, []))
             for candidate in drafts.get(index, []):
@@ -415,6 +450,7 @@ class CourseGraphNodes:
             "anchor_candidates": anchors,
             "travel_estimates": travel_estimates,
             "attempt": state["attempt"] + 1,
+            "meal_refill_days": meal_refills,
         }
 
     @staticmethod
@@ -434,6 +470,9 @@ class CourseGraphNodes:
             for role, count in deficits.items()
         )
         notes = [f"보충 요청: {missing}. 이 역할의 새 후보만 반환하세요."]
+        if {"lunch", "dinner"}.intersection(deficits):
+            notes.append("식사 보충은 이번 한 번만 가능합니다. 끼니별로 서로 다른 상호의 실제 음식점을 제안하세요. "
+                         "현지 공식명과 한글 표기로 같은 지점을 찾을 수 있는 식당을 선택하세요.")
         rejected, duplicates = [], []
         kept = {_scoped_query_key(candidate, destination) for candidate, _ in selected}
         for candidate in draft:
@@ -592,6 +631,10 @@ class CourseGraphNodes:
         days = state["request"].tripCondition.totalDays
         if len(state["completed_days"]) == days:
             return "resolve_anchors"
+        for index in state.get("meal_refill_days", set()):
+            missing = _missing_roles(state["selected_by_day"].get(index, []))
+            if {"lunch", "dinner"}.intersection(missing):
+                raise CourseGenerationError(f"{index + 1}일차의 식사 장소를 보충 후에도 확인하지 못했습니다.")
         remaining = (
             state.get("deadline", float("inf")) - asyncio.get_running_loop().time()
         )

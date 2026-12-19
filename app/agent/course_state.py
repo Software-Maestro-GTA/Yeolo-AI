@@ -137,6 +137,7 @@ class CourseState(TypedDict, total=False):
     drafts: dict[int, list[Candidate]]
     selected_by_day: dict[int, list[Visit]]
     completed_days: set[int]
+    meal_refill_days: set[int]
     place_cache: dict[ScopedCandidateQueryKey, VerifiedPlace | None]
     recent_profiles: list[dict]
     anchor_candidates: dict[int, AnchorCandidates]

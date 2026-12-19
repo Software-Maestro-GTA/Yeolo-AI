@@ -23,6 +23,55 @@ request_data = _request_data
 
 
 @pytest.mark.asyncio
+async def test_partial_day_reserves_distinct_meals_before_requesting_missing_sights(request_data, graph_dependencies):
+    provider, history, llm, draft, places = graph_dependencies
+    candidates = draft.days[0].candidates
+    lunch, dinner = candidates[1], candidates[3]
+    places[lunch.name] = places[dinner.name]
+    spare = lunch.model_copy(update={'name': '다른 점심'})
+    places[spare.name] = VerifiedPlace(places[dinner.name].place.model_copy(
+        update={'placeId': 'places/other-lunch', 'placeName': spare.name}
+    ))
+    partial = DraftDay(candidates=[*candidates[:4], spare])
+    recovery = DraftDay(candidates=[candidates[-1]])
+    llm.side_effect = [draft.model_copy(update={'days': [day]}) for day in (partial, recovery)]
+    result = await build_course_graph(provider, history).ainvoke({'request': request_data})
+    assert {c.name for c, _ in result['selected_by_day'][0]} == {
+        '미술관', '공원', '역사관', '다른 점심', '저녁식당',
+    }
+    assert '식당' not in llm.await_args.kwargs['day_feedback'][0]
+
+
+@pytest.mark.asyncio
+async def test_meal_refill_blocks_rejected_names_even_with_respelled_labels(request_data, graph_dependencies):
+    provider, history, llm, draft, places = graph_dependencies
+    dinner = draft.days[0].candidates[3]
+    dinner.name, dinner.display_name = 'Tokyo Sushi', '도쿄 스시'
+    new = dinner.model_copy(update={'name': 'Other Sushi', 'display_name': '대안 스시'})
+    places[new.name] = places['저녁식당']
+    repeated = [
+        dinner.model_copy(update={'name': 'TokyoSushi', 'display_name': '도쿄스시'}),
+        dinner.model_copy(update={'name': '도쿄 스시', 'display_name': 'Tokyo Sushi'}),
+    ]
+    replacement = DraftDay(candidates=[*repeated, new])
+    llm.side_effect = [draft, draft.model_copy(update={'days': [replacement]})]
+
+    async def search(candidate, destination):
+        if candidate is dinner or candidate in repeated:
+            raise MapsProviderError('not_found')
+        return places[candidate.name]
+
+    provider.search.side_effect = search
+    result = await build_course_graph(provider, history).ainvoke({'request': request_data})
+    assert [c.name for c, _ in result['selected_by_day'][0] if c.meal == 'dinner'] == [new.name]
+    assert [c.args[0].name for c in provider.search.await_args_list if c.args[0].meal == 'dinner'] == [
+        dinner.name, new.name,
+    ]
+    feedback = llm.await_args.kwargs['day_feedback'][0]
+    assert 'Tokyo Sushi' in feedback and '도쿄 스시' in feedback and '후보 3곳' in feedback
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('initial_failure', ['missing_id', 'missing_id_with_extra', 'partial_draft'])
 async def test_recovery_retries_only_incomplete_day_and_preserves_successful_matches(
     request_data, graph_dependencies, initial_failure,

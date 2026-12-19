@@ -980,7 +980,52 @@ async def test_missing_named_meal_recovery_is_bounded_without_inventing_a_venue(
     draft.days[0].candidates = [candidate for candidate in draft.days[0].candidates if candidate.meal != 'dinner']
     with pytest.raises(ValueError):
         await build_course_graph(provider, history).ainvoke({'request': request_data, 'attempt': 0})
-    assert llm.await_count == 3
+    assert llm.await_count == 2
+    feedback = llm.await_args.kwargs['day_feedback'][0]
+    assert '저녁 식당 1곳 부족' in feedback and '점심 식당' not in feedback
+
+
+@pytest.mark.asyncio
+async def test_failed_meal_lookup_uses_same_day_spare_before_refill(request_data, graph_dependencies):
+    from app.agent.course_graph import build_course_graph
+    from app.agent.tools.verified_maps import MapsProviderError, VerifiedPlace
+
+    provider, history, llm, draft, places = graph_dependencies
+    lunch = next(c for c in draft.days[0].candidates if c.meal == 'lunch')
+    spare = lunch.model_copy(update={'name': '예비 식당'})
+    draft.days[0].candidates.append(spare)
+    places[spare.name] = VerifiedPlace(places[lunch.name].place.model_copy(
+        update={'placeName': spare.name, 'placeId': 'places/spare'}
+    ))
+
+    async def search(candidate, destination):
+        if candidate.name == lunch.name:
+            raise MapsProviderError('not_found')
+        return places[candidate.name]
+
+    provider.search.side_effect = search
+    state = await build_course_graph(provider, history).ainvoke({'request': request_data})
+    assert 'places/spare' in {stop.place.placeId for stop in state['course'].itinerary.days[0].stops}
+    llm.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_one_meal_refill_bundles_both_roles_even_on_network_error(request_data, graph_dependencies, mocker):
+    from app.agent import course_drafting
+    from app.agent.course_graph import build_course_graph
+    from app.agent.course_state import CourseGenerationError
+
+    provider, history, _, draft, _ = graph_dependencies
+    mocker.patch('app.agent.course_nodes.draft_candidates', new=course_drafting.draft_candidates)
+    draft.days[0].candidates = [c for c in draft.days[0].candidates if c.meal == 'none']
+    daily = mocker.patch('app.agent.course_drafting._draft_day_candidates',
+                         side_effect=[draft, TimeoutError(), TimeoutError(), TimeoutError(), TimeoutError()])
+    with pytest.raises(CourseGenerationError):
+        await build_course_graph(provider, history).ainvoke({'request': request_data})
+    assert daily.await_count == 2
+    feedback = daily.await_args.kwargs['feedback']
+    assert '점심 식당 1곳 부족' in feedback and '저녁 식당 1곳 부족' in feedback
+    assert '명소 1곳 부족' not in feedback
 
 
 @pytest.mark.asyncio

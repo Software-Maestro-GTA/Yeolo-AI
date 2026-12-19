@@ -218,6 +218,7 @@ async def draft_candidates(
     existing_travel_estimates: dict[int, DayTravelEstimate] | None = None,
     airports_required: bool | None = None,
     day_feedback: dict[int, str] | None = None,
+    meal_refill_days: set[int] | None = None,
     planning_seed: str | None = None,
     area_plan: tuple[DayAreaPlan, ...] | None = None,
 ) -> CourseDraft:
@@ -237,6 +238,7 @@ async def draft_candidates(
         airports_required: Optional airport eligibility override; by default
             each airport role follows its estimated transport mode.
         day_feedback: Slot-specific supplementation instructions per missing date.
+        meal_refill_days: Dates limited to a single call for missing meals, including transport errors.
         planning_seed: Request-local seed for candidate variety.
         area_plan: Shared ordered base-city and neighborhood plan for every date.
 
@@ -351,7 +353,7 @@ async def draft_candidates(
                     # Invalid model output needs slot feedback from the next graph round.
                     if isinstance(error, (ValidationError, OutputParserException)):
                         return
-                    if attempt or (
+                    if attempt or (meal_refill_days and index in meal_refill_days) or (
                         deadline is not None
                         and deadline - asyncio.get_running_loop().time()
                         < MIN_DAILY_DRAFT_BUDGET_SECONDS + 0.2
