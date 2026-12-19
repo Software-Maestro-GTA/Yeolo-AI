@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import runpy
 from uuid import UUID
 
 import httpx
@@ -48,7 +49,7 @@ def output_for(operation):
 def completion(output):
     return httpx.Response(200, headers={'x-abto-request-id': 'offline-request'}, json={
         'id': 'chatcmpl-offline', 'object': 'chat.completion', 'created': 0,
-        'model': 'gemini-3.8-flash',
+        'model': 'offline-model',
         'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': json.dumps(output)}, 'finish_reason': 'stop'}],
         'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15},
     })
@@ -89,11 +90,21 @@ def offline_wire(mocker):
     return install
 
 
+def test_default_gemini_models_and_thinking_level(monkeypatch, mocker):
+    mocker.patch('dotenv.load_dotenv')
+    monkeypatch.delenv('GEMINI_MODEL_NAME', raising=False)
+    monkeypatch.delenv('COURSE_GEMINI_MODEL_NAME', raising=False)
+    monkeypatch.delenv('GEMINI_THINKING_LEVEL', raising=False)
+    defaults = runpy.run_path('app/core/config.py')['settings']
+    assert defaults.GEMINI_MODEL_NAME == 'gemini-4-hydrogen'
+    assert defaults.COURSE_GEMINI_MODEL_NAME == 'gemini-3.8-flash'
+    assert defaults.GEMINI_THINKING_LEVEL == 'low'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation', ['taste', 'summary', 'candidates'])
-async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(operation, offline_wire, mocker):
+async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(operation, offline_wire):
     requests = []
-    mocker.patch.object(settings, 'GEMINI_MODEL_NAME', 'gemini-3.8-flash')
     def respond(request):
         requests.append(request)
         return completion(output_for(operation))
@@ -111,7 +122,9 @@ async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(o
     assert request.headers['x-abto-feature-id'] == FEATURES[operation]
     assert request.extensions['timeout']['read'] == 60.
     body = json.loads(request.content)
-    assert body['model'] == 'gemini-3.8-flash'
+    expected_model = settings.COURSE_GEMINI_MODEL_NAME if operation == 'candidates' else settings.GEMINI_MODEL_NAME
+    assert body['model'] == expected_model
+    assert body['reasoning_effort'] == 'low'
     assert body['stream'] is False
     assert body['response_format']['type'] == 'json_schema'
     assert body['response_format']['json_schema']['schema']['properties']
@@ -143,7 +156,6 @@ async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(o
     allowed = {'model', 'messages', 'stream', 'response_format', 'max_completion_tokens', 'reasoning_effort'}
     assert set(body) <= allowed
     if operation == 'candidates':
-        assert body['reasoning_effort'] == 'low'
         assert body['max_completion_tokens'] == 5000
         response_schema = body['response_format']['json_schema']
         assert response_schema['name'] == 'CourseDraft'
@@ -177,7 +189,6 @@ async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(o
             'name', 'english_name', 'display_name',
         }
     else:
-        assert 'reasoning_effort' not in body
         assert 'max_completion_tokens' not in body
     assert get_abto().get_headers() == {}
     assert len(clients) == 2 and all(client.is_closed for client in clients)
@@ -336,7 +347,8 @@ async def test_missing_credentials_create_no_model(operation, key, mocker):
 
 
 @pytest.mark.asyncio
-async def test_parallel_features_keep_user_context_isolated(offline_wire):
+async def test_parallel_features_keep_user_context_and_models_isolated(offline_wire, mocker):
+    mocker.patch.object(settings, 'COURSE_GEMINI_MODEL_NAME', 'offline-course-override')
     requests = []
     ready = asyncio.Event()
     async def respond(request):
@@ -349,8 +361,12 @@ async def test_parallel_features_keep_user_context_isolated(offline_wire):
     clients = offline_wire(respond)
     second_id = UUID('660e8400-e29b-41d4-a716-446655440001')
     await asyncio.wait_for(asyncio.gather(invoke('taste'), invoke('candidates', second_id)), timeout=3)
-    assert {(request.headers['x-abto-feature-id'], request.headers['x-abto-device-id']) for request in requests} == {
-        (FEATURES['taste'], str(USER_ID)), (FEATURES['candidates'], str(second_id)),
+    assert {
+        (request.headers['x-abto-feature-id'], request.headers['x-abto-device-id'], json.loads(request.content)['model'])
+        for request in requests
+    } == {
+        (FEATURES['taste'], str(USER_ID), settings.GEMINI_MODEL_NAME),
+        (FEATURES['candidates'], str(second_id), 'offline-course-override'),
     }
     assert len(clients) == 4 and all(client.is_closed for client in clients)
     assert get_abto().get_headers() == {}

@@ -106,6 +106,7 @@ async def _generate_structured[Output: BaseModel](
             model=settings.GEMINI_MODEL_NAME,
             use_responses_api=False,
             temperature=None,
+            reasoning_effort=settings.GEMINI_THINKING_LEVEL,
             timeout=max(10., settings.TASTE_ANALYSIS_TIMEOUT_SECONDS),
             max_retries=0,
             **sync_options,

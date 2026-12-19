@@ -144,10 +144,10 @@ async def _draft_day_candidates(
     try:
         async_options = abto.async_openai_options()
         model = ChatOpenAI(
-            model=settings.GEMINI_MODEL_NAME,
+            model=settings.COURSE_GEMINI_MODEL_NAME,
             use_responses_api=False,
             temperature=None,
-            reasoning_effort="low",
+            reasoning_effort=settings.GEMINI_THINKING_LEVEL,
             max_retries=0,
             timeout=DAILY_DRAFT_TIMEOUT_SECONDS,
             max_tokens=5000,

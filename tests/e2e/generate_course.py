@@ -219,7 +219,7 @@ async def test_generate_course_e2e_combinations(case_name, mbti_val, include_tas
 async def run_local_test():
     print("==================================================")
     print("로컬 Gemini API 기반 맞춤 코스 생성 연동 및 Markdown 추출 테스트 시작")
-    print(f"- 사용 모델: {settings.GEMINI_MODEL_NAME}")
+    print(f"- 사용 모델: {settings.COURSE_GEMINI_MODEL_NAME}")
     print(f"- API 키 설정 여부: {'설정 완료 (Yes)' if settings.GEMINI_API_KEY else '설정 누락 (No)'}")
     print("==================================================")
 

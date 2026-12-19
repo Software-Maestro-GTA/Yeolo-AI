@@ -14,6 +14,9 @@ def offline_calling_configuration(mocker):
     mocker.patch.object(settings, 'ABTO_CALLING_KEY', 'ck-abto-offline')
     mocker.patch.object(settings, 'ABTO_GATEWAY_BASE_URL', 'https://gateway.abto.app/v1')
     mocker.patch.object(settings, 'GEMINI_API_KEY', 'offline-gemini-key')
+    mocker.patch.object(settings, 'GEMINI_MODEL_NAME', 'gemini-4-hydrogen')
+    mocker.patch.object(settings, 'COURSE_GEMINI_MODEL_NAME', 'gemini-3.8-flash')
+    mocker.patch.object(settings, 'GEMINI_THINKING_LEVEL', 'low')
     mocker.patch.object(settings, 'MYREALTRIP_ADULTS', 1)
     get_abto.cache_clear()
     yield

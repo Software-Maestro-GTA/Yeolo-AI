@@ -109,10 +109,10 @@ async def plan_course_areas(
             async_options = abto.async_openai_options()
             await clients.enter_async_context(async_options['http_client'])
             model = ChatOpenAI(
-                model=settings.GEMINI_MODEL_NAME,
+                model=settings.COURSE_GEMINI_MODEL_NAME,
                 use_responses_api=False,
                 temperature=None,
-                reasoning_effort='low',
+                reasoning_effort=settings.GEMINI_THINKING_LEVEL,
                 timeout=remaining,
                 max_retries=0,
                 max_tokens=800,
