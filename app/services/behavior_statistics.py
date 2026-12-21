@@ -10,6 +10,9 @@ from app.schemas.behavior import BehaviorItemSchema
 from app.services.behavior_evidence import ENVIRONMENT_TYPES, FIELD_TYPES
 
 VISIT_WINDOW = timedelta(hours=2)
+FOOD_VENUE_TYPES = FIELD_TYPES["foodPreference.cafeDessert"] | {
+    "restaurant", "fine_dining_restaurant", "meal_takeaway", "meal_delivery",
+}
 UNKNOWN_PLACES = {
     "",
     "unknown",
@@ -108,9 +111,13 @@ def build_behavior_statistics(items: list[BehaviorItemSchema]) -> dict[str, Any]
                     "types": set(),
                 }
             )
-        visits[-1]["types"].update(
-            _normalize(value) for value in item.location.placeTypes if _normalize(value)
-        )
+        types = {_normalize(value) for value in item.location.placeTypes}
+        types.discard("")
+        # Google can tag a café or restaurant as a store. Keep explicit retail
+        # types such as shopping_mall but do not infer shopping from that tag.
+        if not FOOD_VENUE_TYPES.isdisjoint(types):
+            types.discard("store")
+        visits[-1]["types"].update(types)
     categories: Counter[str] = Counter()
     category_days: dict[str, set[str]] = defaultdict(set)
     field_visits: Counter[str] = Counter()
