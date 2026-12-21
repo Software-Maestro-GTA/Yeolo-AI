@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.schemas.taste_profile import TasteProfileSchema
 
 SUMMARY_TYPE_COUNT = 3
+ScaleLabel = Annotated[str, Field(min_length=1, max_length=2, pattern=r"^[가-힣]+$")]
 
 # Four Korean characters per tag fit even when the model returns four tags.
 GeneratedHashtag = Annotated[str, Field(
@@ -39,8 +40,8 @@ class SummaryTypeCopy(SummaryModel):
 class SummaryType(SummaryTypeCopy):
     """An observed interest, a visit distribution or a factual record."""
 
-    lowName: str = Field(..., min_length=1, max_length=16, description="관심 신호가 약한 방향")
-    highName: str = Field(..., min_length=1, max_length=16, description="관심 신호가 강한 방향")
+    lowName: ScaleLabel = Field(description="취향 막대 왼쪽 문구 (한글 최대 2자)")
+    highName: ScaleLabel = Field(description="취향 막대 오른쪽 문구 (한글 최대 2자)")
     score: int = Field(..., strict=True, ge=0, le=100, description="보정 점수의 0~100 표시값, 확률 아님")
 
 

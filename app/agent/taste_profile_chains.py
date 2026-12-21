@@ -1,4 +1,4 @@
-"""Two sequential structured calls sharing the existing taste ABTO route."""
+"""Structured taste analysis, summary and optional city correction sharing the existing taste ABTO route."""
 
 import logging
 import random
@@ -10,11 +10,11 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, ValidationError
 
 from app.agent.prompts import TASTE_PROFILE_PROMPT
-from app.agent.taste_summary_prompt import TASTE_SUMMARY_PROMPT
+from app.agent.taste_summary_prompt import RETRY_CITY_PROMPT, TASTE_SUMMARY_PROMPT
 from app.core.config import settings
 from app.core.llm import get_abto
 from app.schemas.taste_profile import TasteProfileAnalysisOutput
-from app.schemas.taste_summary import TasteSummaryDraft
+from app.schemas.taste_summary import CityRecommendation, TasteSummaryDraft
 
 logger = logging.getLogger(__name__)
 SAFE_TRAVEL_HASHTAGS = (
@@ -77,6 +77,11 @@ async def generate_taste_summary(summary_context: str, *, user_id: UUID) -> Tast
     return await _generate_structured(
         TASTE_SUMMARY_PROMPT, {"summary_context": summary_context}, TasteSummaryDraft, user_id,
     )
+
+
+async def regenerate_city(choices: str, *, user_id: UUID) -> CityRecommendation:
+    """Request only a replacement city and reason from verified choices."""
+    return await _generate_structured(RETRY_CITY_PROMPT, {"choices": choices}, CityRecommendation, user_id)
 
 
 async def _generate_structured[Output: BaseModel](

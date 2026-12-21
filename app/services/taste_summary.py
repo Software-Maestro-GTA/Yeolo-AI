@@ -49,7 +49,7 @@ def _fallback_rows(stats: dict[str, Any]) -> Iterator[dict[str, Any]]:
         yield {
             "kind": "pattern", "typeCode": "PLACE_EXPLORATION",
             "typeName": "여행지를 고르는 방식",
-            "lowName": "익숙한 곳", "highName": "새로운 곳", "score": score,
+            "lowName": "단골", "highName": "탐험", "score": score,
             "visitCount": count, "distinctDayCount": stats["distinctDayCount"],
             "isProvisional": True, "isObserved": False,
         }

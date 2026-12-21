@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.schemas.behavior import BehaviorAnalysisRequest
-from app.schemas.taste_summary import TasteSummary, TasteSummaryDraft
+from app.schemas.taste_summary import SummaryType, TasteSummary, TasteSummaryDraft
 from app.services.taste_summary import (
     InsufficientTasteEvidenceError,
     assemble_taste_summary,
@@ -283,11 +283,25 @@ def test_one_interest_and_fallbacks_share_no_invented_preference_scores():
     assert by_code['PLACE_EXPLORATION'].score == 60
     assert by_code['RECORD_DAYS'].score == 50
     assert by_code['RECORD_DAYS'].typeName == '여행을 담은 날 · 6일'
-    assert by_code['PLACE_EXPLORATION'].lowName == '익숙한 곳'
-    assert by_code['PLACE_EXPLORATION'].highName == '새로운 곳'
+    assert by_code['PLACE_EXPLORATION'].lowName == '단골'
+    assert by_code['PLACE_EXPLORATION'].highName == '탐험'
+    assert (by_code['RECORD_DAYS'].lowName, by_code['RECORD_DAYS'].highName) == ('적음', '많음')
     assert all('쇼핑' not in item.typeName for item in summary.types)
     assert all(item['typeCode'] not in {'PLACE_EXPLORATION', 'RECORD_DAYS'}
                for item in context.recommendation_interests)
+
+
+@pytest.mark.parametrize('field', ['lowName', 'highName'])
+@pytest.mark.parametrize('invalid', ['재방문', '새로운 곳', 'A1', ''])
+def test_only_scale_endpoints_are_limited_to_two_korean_characters(field, invalid):
+    row = {
+        'typeCode': 'PLACE_EXPLORATION', 'typeName': '새로운 곳 탐험',
+        'lowName': '단골', 'highName': '탐험', 'score': 60,
+    }
+    assert SummaryType.model_validate(row).typeName == '새로운 곳 탐험'
+    with pytest.raises(ValidationError) as error:
+        SummaryType.model_validate({**row, field: invalid})
+    assert error.value.errors()[0]['loc'] == (field,)
 
 
 def test_address_only_visits_use_recorded_patterns_without_claiming_nightlife():

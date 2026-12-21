@@ -35,6 +35,31 @@ Gemini는 후보 중 세 항목을 골라 순서와 한국어 이름을 정합�
 점수를 연결합니다. 관심사가 세 개 미만이면 재방문 경향이나 실제 여행 기록으로 부족한 칸을 채웁니다.
 촬영 시간대와 지역 분포는 화면의 취향 유형으로 사용하지 않습니다.
 
+### 추천 여행지 검증
+
+`app/data/locations/`에는 BE가 생성한 국가·도시 TSV 두 개가 들어 있습니다.
+추천의 국가와 도시를 같은 지역 안에서 등록된 한국어·영어 정식명으로 확인합니다.
+예를 들어 `Taiwan / Taipei`는 `대만 / 타이베이`로 반환합니다. 접두어와 타국 동명 도시로 추정하지 않습니다.
+
+첫 추천이 등록되지 않은 조합일 때만 관심사와 검증된 후보를 보내 도시와 추천 이유를 한 번 더 요청합니다.
+추가 요청은 총 분석 기한 안에서 최대 8초로 제한하고 완료 처리에 1초를 남깁니다.
+시간이 부족하거나 재추천이 유효하지 않으면 관심사에 맞는 등록 도시와 준비된 이유를 사용합니다.
+해당 관심사가 없으면 서울을 일반 여행지로 소개합니다. 첫 요약의 소개·해시태그·유형과 취향 점수는 유지합니다.
+
+BE에서 여행지를 갱신하면 다음 명령으로 같은 버전을 반영합니다. 기본 경로는 형제 디렉터리
+`../Yeolo-BE/src/main/resources/data/locations`이며 `--source`로 바꿀 수 있습니다.
+BE를 먼저 배포하고 여행지 적재를 확인한 뒤 AI를 배포합니다. 실행 중 BE의 DB나 지도 API를 조회하지 않습니다.
+
+```bash
+python3 scripts/sync_destinations.py
+python3 scripts/sync_destinations.py --check
+bash .agents/hooks/test.sh -- tests/test_destinations.py
+```
+
+지명과 인구는 [GeoNames](https://www.geonames.org/)의 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 데이터에서 선별했습니다.
+국가 이름과 통화 정보는 [Unicode CLDR](https://github.com/unicode-org/cldr-json)에서, 일부 한국어 지명은 [Wikidata](https://www.wikidata.org/)에서 가져왔습니다.
+여행지 표기는 서비스에 맞춰 보정했습니다.
+
 ## 여행 코스 생성
 
 API-AI-2의 코스 생성 완료 응답에서 Google 장소 ID는 `itinerary.days[].stops[].place.placeId`로 반환합니다.

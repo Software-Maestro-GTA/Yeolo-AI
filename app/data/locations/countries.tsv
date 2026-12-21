@@ -1,0 +1,205 @@
+#version	travel-geonames-20261221-v1
+# countryId	nameKo	nameEn	capitalCityId	currencyCode	currencySymbol
+AD	안도라	Andorra	3041563	EUR	€
+AE	아랍에미리트	United Arab Emirates	292968	AED	AED
+AF	아프가니스탄	Afghanistan	1138958	AFN	؋
+AG	앤티가 바부다	Antigua & Barbuda	3576022	XCD	$
+AL	알바니아	Albania	3183875	ALL	ALL
+AM	아르메니아	Armenia	616052	AMD	֏
+AO	앙골라	Angola	2240449	AOA	Kz
+AR	아르헨티나	Argentina	3435910	ARS	$
+AT	오스트리아	Austria	2761369	EUR	€
+AU	오스트레일리아	Australia	2172517	AUD	$
+AZ	아제르바이잔	Azerbaijan	587084	AZN	₼
+BA	보스니아 헤르체고비나	Bosnia & Herzegovina	3191281	BAM	KM
+BB	바베이도스	Barbados	3374036	BBD	$
+BD	방글라데시	Bangladesh	1185241	BDT	৳
+BE	벨기에	Belgium	2800866	EUR	€
+BF	부르키나파소	Burkina Faso	2357048	XOF	F CFA
+BG	불가리아	Bulgaria	727011	EUR	€
+BH	바레인	Bahrain	290340	BHD	BHD
+BI	부룬디	Burundi	426272	BIF	BIF
+BJ	베냉	Benin	2392087	XOF	F CFA
+BN	브루나이	Brunei	1820906	BND	$
+BO	볼리비아	Bolivia	3903987	BOB	Bs
+BR	브라질	Brazil	3469058	BRL	R$
+BS	바하마	Bahamas	3571824	BSD	$
+BT	부탄	Bhutan	1252416	BTN	BTN
+BW	보츠와나	Botswana	933773	BWP	P
+BY	벨라루스	Belarus	625144	BYN	р.
+BZ	벨리즈	Belize	3582672	BZD	$
+CA	캐나다	Canada	6094817	CAD	$
+CD	콩고-킨샤사	Congo - Kinshasa	2314302	CDF	CDF
+CF	중앙 아프리카 공화국	Central African Republic	2389853	XAF	FCFA
+CG	콩고-브라자빌	Congo - Brazzaville	2260535	XAF	FCFA
+CH	스위스	Switzerland	2661552	CHF	Fr.
+CI	코트디부아르	Côte d’Ivoire	2279755	XOF	F CFA
+CL	칠레	Chile	3871336	CLP	$
+CM	카메룬	Cameroon	2220957	XAF	FCFA
+CN	중국	China	1816670	CNY	¥
+CO	콜롬비아	Colombia	3688689	COP	$
+CR	코스타리카	Costa Rica	3621849	CRC	₡
+CU	쿠바	Cuba	3553478	CUP	$
+CV	카보베르데	Cape Verde	3374333	CVE	CVE
+CY	키프로스	Cyprus	146268	EUR	€
+CZ	체코	Czechia	3067696	CZK	Kč
+DE	독일	Germany	2950159	EUR	€
+DJ	지부티	Djibouti	223817	DJF	DJF
+DK	덴마크	Denmark	2618425	DKK	kr
+DM	도미니카	Dominica	3575635	XCD	$
+DO	도미니카 공화국	Dominican Republic	3492908	DOP	$
+DZ	알제리	Algeria	2507480	DZD	DZD
+EC	에콰도르	Ecuador	3652462	USD	$
+EE	에스토니아	Estonia	588409	EUR	€
+EG	이집트	Egypt	360630	EGP	E£
+ER	에리트리아	Eritrea	343300	ERN	ERN
+ES	스페인	Spain	3117735	EUR	€
+ET	에티오피아	Ethiopia	344979	ETB	ETB
+FI	핀란드	Finland	658225	EUR	€
+FJ	피지	Fiji	2198148	FJD	$
+FM	미크로네시아	Micronesia	2081986	USD	$
+FR	프랑스	France	2988507	EUR	€
+GA	가봉	Gabon	2399697	XAF	FCFA
+GB	영국	United Kingdom	2643743	GBP	£
+GD	그레나다	Grenada	3579925	XCD	$
+GE	조지아	Georgia	611717	GEL	₾
+GH	가나	Ghana	2306104	GHS	GH₵
+GM	감비아	Gambia	2413876	GMD	GMD
+GN	기니	Guinea	2422465	GNF	FG
+GQ	적도 기니	Equatorial Guinea	12226438	XAF	FCFA
+GR	그리스	Greece	264371	EUR	€
+GT	과테말라	Guatemala	3598132	GTQ	Q
+GU	괌	Guam	4044012	USD	$
+GW	기니비사우	Guinea-Bissau	2374775	XOF	F CFA
+GY	가이아나	Guyana	3378644	GYD	$
+HK	홍콩	Hong Kong	1819729	HKD	$
+HN	온두라스	Honduras	3600949	HNL	L
+HR	크로아티아	Croatia	3186886	EUR	€
+HT	아이티	Haiti	3718426	HTG	HTG
+HU	헝가리	Hungary	3054643	HUF	Ft
+ID	인도네시아	Indonesia	1642911	IDR	Rp
+IE	아일랜드	Ireland	2964574	EUR	€
+IL	이스라엘	Israel		ILS	₪
+IN	인도	India	1261481	INR	₹
+IQ	이라크	Iraq	98182	IQD	IQD
+IR	이란	Iran	112931	IRR	IRR
+IS	아이슬란드	Iceland	3413829	ISK	kr
+IT	이탈리아	Italy	3169070	EUR	€
+JM	자메이카	Jamaica	3489854	JMD	$
+JO	요르단	Jordan	250441	JOD	JOD
+JP	일본	Japan	1850147	JPY	¥
+KE	케냐	Kenya	184745	KES	KES
+KG	키르기스스탄	Kyrgyzstan	1528675	KGS	⃀
+KH	캄보디아	Cambodia	1821306	KHR	៛
+KI	키리바시	Kiribati	2110257	AUD	$
+KM	코모로	Comoros	921772	KMF	CF
+KN	세인트키츠 네비스	St. Kitts & Nevis	3575551	XCD	$
+KP	북한	North Korea	1871859	KPW	₩
+KR	대한민국	South Korea	1835848	KRW	₩
+KW	쿠웨이트	Kuwait	285787	KWD	KWD
+KZ	카자흐스탄	Kazakhstan	1526273	KZT	₸
+LA	라오스	Laos	1651944	LAK	₭
+LB	레바논	Lebanon	276781	LBP	L£
+LC	세인트루시아	St. Lucia	3576812	XCD	$
+LI	리히텐슈타인	Liechtenstein	3042030	CHF	Fr.
+LK	스리랑카	Sri Lanka	1248991	LKR	Rs
+LR	라이베리아	Liberia	2274895	LRD	$
+LS	레소토	Lesotho	932505	ZAR	R
+LT	리투아니아	Lithuania	593116	EUR	€
+LU	룩셈부르크	Luxembourg	2960316	EUR	€
+LV	라트비아	Latvia	456172	EUR	€
+LY	리비아	Libya	2210247	LYD	LYD
+MA	모로코	Morocco	2538475	MAD	MAD
+MC	모나코	Monaco	2993458	EUR	€
+MD	몰도바	Moldova	618426	MDL	MDL
+ME	몬테네그로	Montenegro	3193044	EUR	€
+MG	마다가스카르	Madagascar	1070940	MGA	Ar
+MH	마셜 제도	Marshall Islands	2113779	USD	$
+MK	북마케도니아	North Macedonia	785842	MKD	MKD
+ML	말리	Mali	2460596	XOF	F CFA
+MM	미얀마	Myanmar (Burma)	6611854	MMK	K
+MN	몽골	Mongolia	2028462	MNT	₮
+MO	마카오	Macau	1821274	MOP	MOP
+MP	북마리아나 제도	Northern Mariana Islands	7828758	USD	$
+MR	모리타니	Mauritania	2377450	MRU	MRU
+MT	몰타	Malta	2562305	EUR	€
+MU	모리셔스	Mauritius	934154	MUR	Rs
+MV	몰디브	Maldives	1282027	MVR	MVR
+MW	말라위	Malawi	927967	MWK	MWK
+MX	멕시코	Mexico	3530597	MXN	$
+MY	말레이시아	Malaysia	1735161	MYR	RM
+MZ	모잠비크	Mozambique	1040652	MZN	MZN
+NA	나미비아	Namibia	3352136	NAD	$
+NC	뉴칼레도니아	New Caledonia	2139521	XPF	CFPF
+NE	니제르	Niger	2440485	XOF	F CFA
+NG	나이지리아	Nigeria	2352778	NGN	₦
+NI	니카라과	Nicaragua	3617763	NIO	C$
+NL	네덜란드	Netherlands	2759794	EUR	€
+NO	노르웨이	Norway	3143244	NOK	kr
+NP	네팔	Nepal	1283240	NPR	Rs
+NR	나우루	Nauru	7626461	AUD	$
+NZ	뉴질랜드	New Zealand	2179537	NZD	$
+OM	오만	Oman	287286	OMR	OMR
+PA	파나마	Panama	3703443	PAB	PAB
+PE	페루	Peru	3936456	PEN	PEN
+PF	프랑스령 폴리네시아	French Polynesia	4033936	XPF	CFPF
+PG	파푸아뉴기니	Papua New Guinea	2088122	PGK	PGK
+PH	필리핀	Philippines	1701668	PHP	₱
+PK	파키스탄	Pakistan	1176615	PKR	Rs
+PL	폴란드	Poland	756135	PLN	zł
+PR	푸에르토리코	Puerto Rico	4568127	USD	$
+PS	팔레스타인	Palestine		ILS	₪
+PT	포르투갈	Portugal	2267057	EUR	€
+PW	팔라우	Palau	8063361	USD	$
+PY	파라과이	Paraguay	3439389	PYG	₲
+QA	카타르	Qatar	290030	QAR	QAR
+RO	루마니아	Romania	683506	RON	L
+RS	세르비아	Serbia	792680	RSD	RSD
+RU	러시아	Russia	524901	RUB	₽
+RW	르완다	Rwanda	202061	RWF	RF
+SA	사우디아라비아	Saudi Arabia	108410	SAR	SAR
+SB	솔로몬 제도	Solomon Islands	2108502	SBD	$
+SC	세이셸	Seychelles	241131	SCR	SCR
+SD	수단	Sudan	379252	SDG	SDG
+SE	스웨덴	Sweden	2673730	SEK	kr
+SG	싱가포르	Singapore	1880252	SGD	$
+SI	슬로베니아	Slovenia	3196359	EUR	€
+SK	슬로바키아	Slovakia	3060972	EUR	€
+SL	시에라리온	Sierra Leone	2409306	SLE	SLE
+SM	산마리노	San Marino	3168070	EUR	€
+SN	세네갈	Senegal	2253354	XOF	F CFA
+SO	소말리아	Somalia	53654	SOS	SOS
+SR	수리남	Suriname	3383330	SRD	$
+SS	남수단	South Sudan	373303	SSP	£
+ST	상투메 프린시페	São Tomé & Príncipe	2410763	STN	Db
+SV	엘살바도르	El Salvador	3583361	USD	$
+SY	시리아	Syria	170654	SYP	£
+SZ	에스와티니	Eswatini	934985	SZL	SZL
+TD	차드	Chad	2427123	XAF	FCFA
+TG	토고	Togo	2365267	XOF	F CFA
+TH	태국	Thailand	1609350	THB	฿
+TJ	타지키스탄	Tajikistan	1221874	TJS	TJS
+TL	동티모르	Timor-Leste	1645457	USD	$
+TM	투르크메니스탄	Turkmenistan	162183	TMT	TMT
+TN	튀니지	Tunisia	2464470	TND	TND
+TO	통가	Tonga	4032402	TOP	T$
+TR	튀르키예	Türkiye	323786	TRY	₺
+TT	트리니다드 토바고	Trinidad & Tobago	3573890	TTD	$
+TV	투발루	Tuvalu	2110394	AUD	$
+TW	대만	Taiwan	1668341	TWD	NT$
+TZ	탄자니아	Tanzania	160196	TZS	TZS
+UA	우크라이나	Ukraine	703448	UAH	₴
+UG	우간다	Uganda	232422	UGX	UGX
+US	미국	United States	4140963	USD	$
+UY	우루과이	Uruguay	3441575	UYU	$
+UZ	우즈베키스탄	Uzbekistan	1512569	UZS	UZS
+VA	바티칸 시국	Vatican City	6691831	EUR	€
+VC	세인트빈센트그레나딘	St. Vincent & Grenadines	3577887	XCD	$
+VE	베네수엘라	Venezuela	3646738	VES	VES
+VN	베트남	Vietnam	1581130	VND	₫
+VU	바누아투	Vanuatu	2135171	VUV	VUV
+WS	사모아	Samoa	4035413	WST	WST
+YE	예멘	Yemen	71137	YER	YER
+ZA	남아프리카	South Africa	964137	ZAR	R
+ZM	잠비아	Zambia	909137	ZMW	ZK
+ZW	짐바브웨	Zimbabwe	890299	ZWG	ZWG

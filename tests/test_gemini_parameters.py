@@ -590,3 +590,33 @@ async def test_same_day_five_photo_api_and_reported_hashtag_error_complete_over_
     assert len(requests) == 2
     assert all(str(item.url) == 'https://gateway.abto.app/v1/chat/completions' for item in requests)
     assert len(clients) == 4 and all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
+async def test_unsupported_city_requests_only_a_replacement_over_sdk_wire(offline_wire):
+    from app.services.behavior_service import _summarize_profile
+    from tests.test_taste_summary import draft_for, three_interest_context
+
+    _, _, context = three_interest_context()
+    requests = []
+
+    def respond(http_request):
+        body = json.loads(http_request.content)
+        schema = body["response_format"]["json_schema"]["name"]
+        requests.append(schema)
+        if schema == "TasteSummaryDraft":
+            draft = draft_for(json.dumps(context.model_input())).model_dump()
+            draft["recommendCity"].update(countryName="중국", cityName="타이베이")
+            return completion(draft)
+        data = json.loads(body["messages"][-1]["content"])
+        assert set(data) == {"recommendationInterests", "retryDestinations"}
+        assert {"countryName": "대만", "cityName": "타이베이"} in data["retryDestinations"]
+        return completion({"countryName": "대만", "cityName": "타이베이", "reason": "다양한 전시를 즐길 수 있어요."})
+
+    clients = offline_wire(respond)
+    summary = await _summarize_profile(context, USER_ID)
+    assert requests == ["TasteSummaryDraft", "CityRecommendation"]
+    assert summary.recommendCity.countryName == "대만"
+    assert summary.recommendCity.cityName == "타이베이"
+    assert summary.recommendCity.reason == "다양한 전시를 즐길 수 있어요."
+    assert len(clients) == 4 and all(client.is_closed for client in clients)
