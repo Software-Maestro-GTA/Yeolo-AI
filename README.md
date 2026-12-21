@@ -44,7 +44,21 @@ SQLite에는 사용자·국가·도시별로 최근 14일 동안 생성한 코�
 
 [Validate](.github/workflows/validate.yml)는 PR을 열거나 업데이트할 때, `dev` 또는 `main`에 푸시할 때 실행됩니다. GitHub Actions에서 수동으로 검증할 수도 있습니다.
 
-개발과 테스트는 로컬에서 진행하며 별도 dev 서버는 운영하지 않습니다. Oracle Cloud에 prod 서버를 구축할 때까지 서버 배포는 중단합니다. [기존 AWS prod 설정](.github/disabled/aws-prod.yml.disabled)은 참고용으로만 보관하며 GitHub Actions에서 실행되지 않습니다.
+[Deploy production](.github/workflows/deploy-production.yml)은 같은 저장소의 `dev` → `main` PR이 머지되면
+병합 결과를 다시 검증하고 Linux amd64 이미지를 GHCR에 올립니다. 서울 Lightsail의 `ai`만 이미지
+다이제스트로 교체합니다. dev 푸시, main 직접 푸시, 다른 브랜치의 PR과 미병합 종료는 자동 배포하지 않습니다.
+
+GitHub **Actions → Deploy production → Run workflow**에서 `main`을 선택합니다.
+
+- `check`는 OIDC와 SSM 문서의 Docker·터널 상태를 확인합니다. 이미지와 설정은 변경하지 않습니다.
+- `prepare`는 해당 컨테이너가 없는 최초 설치에서 이미지와 환경 파일만 준비합니다. 자동 배포에서도 DB와 대상 컨테이너가 모두 없으면 준비만 하고 안내를 남깁니다.
+- `deploy`는 현재 main을 다시 빌드하고 GitHub `production` 변경값을 반영합니다. DB가 healthy여야 하고 BE는 AI 상태도 확인합니다. 환경 변수만 바꿔도 이 모드로 반영할 수 있습니다.
+
+환경별 AWS 역할과 전용 SSM 문서는 GitHub `production`에서 관리합니다. 이미지 게시와 배포 권한은 분리됩니다.
+GHCR 패키지 생성과 해당 저장소의 Actions 읽기·쓰기가 허용돼야 합니다. 배포 작업의 단기 읽기 토큰과
+설정은 SSM SecureString으로 전달합니다. 개인 토큰이나 AWS 장기 액세스 키를 등록할 필요가 없습니다.
+실행 실패 시 Actions에 표시된 명령 ID로 서울 리전의 Systems Manager → Run Command에서 확인합니다.
+
 
 ## CloudWatch 요청 로그
 

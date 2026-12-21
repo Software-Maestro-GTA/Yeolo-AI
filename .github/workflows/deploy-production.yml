@@ -1,0 +1,113 @@
+name: Deploy production
+
+on:
+  pull_request:
+    branches: [main]
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check tests SSM only, prepare stages the first release, deploy replaces ai"
+        type: choice
+        options: [check, prepare, deploy]
+        required: true
+        default: check
+
+permissions:
+  contents: read
+
+# Unmerged and unrelated PRs must never displace a pending production run.
+concurrency:
+  group: production-${{ (github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository)) && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.pull_request.merged == true &&
+        github.event.pull_request.head.ref == 'dev' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    uses: ./.github/workflows/validate.yml
+
+  image:
+    needs: verify
+    if: inputs.mode != 'check'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish the validated commit to GHCR
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/software-maestro-gta/yeolo-ai
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64 --push \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --metadata-file "$RUNNER_TEMP/build.json" -t "$IMAGE:$GITHUB_SHA" .
+          jq -er '"digest=" + (."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$")))' \
+            "$RUNNER_TEMP/build.json" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: [verify, image]
+    if: >-
+      !cancelled() && needs.verify.result == 'success' &&
+      (needs.image.result == 'success' || inputs.mode == 'check')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reject a superseded commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: yeolo-ai-${{ github.run_id }}
+          role-duration-seconds: 900
+      - name: Submit a restricted SSM command and wait for completion
+        run: python3 scripts/release.py ai
+        env:
+          MODE: ${{ inputs.mode || 'auto' }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+          SSM_DOCUMENT_NAME: ${{ vars.SSM_DOCUMENT_NAME }}
+          SSM_INSTANCE_ID: ${{ vars.SSM_INSTANCE_ID }}
+          SSM_PARAMETER_PREFIX: ${{ vars.SSM_PARAMETER_PREFIX }}
+          APP_ABTO_CALLING_KEY: ${{ secrets.ABTO_CALLING_KEY }}
+          APP_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          APP_GOOGLE_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+          APP_ABTO_GATEWAY_BASE_URL: ${{ vars.ABTO_GATEWAY_BASE_URL }}
+          APP_COURSE_MAPS_CONCURRENCY: ${{ vars.COURSE_MAPS_CONCURRENCY }}
+          APP_COURSE_TIMEOUT_SECONDS: ${{ vars.COURSE_TIMEOUT_SECONDS }}
+          APP_GEMINI_MODEL_NAME: ${{ vars.GEMINI_MODEL_NAME }}
+          APP_GEMINI_THINKING_LEVEL: ${{ vars.GEMINI_THINKING_LEVEL }}
+          APP_LANGCHAIN_TRACING_V2: ${{ vars.LANGCHAIN_TRACING_V2 }}
+          APP_LANGSMITH_TRACING: ${{ vars.LANGSMITH_TRACING }}
+          APP_LOG_LEVEL: ${{ vars.LOG_LEVEL }}
+          APP_MYREALTRIP_ADULTS: ${{ vars.MYREALTRIP_ADULTS }}
+          APP_TASTE_ANALYSIS_TIMEOUT_SECONDS: ${{ vars.TASTE_ANALYSIS_TIMEOUT_SECONDS }}
