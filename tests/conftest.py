@@ -1,11 +1,14 @@
 """Keep unit tests independent of provider credentials and external networks."""
 
+import io
+import logging
 import os
 
 import pytest
 
 from app.core.config import settings
 from app.core.llm import get_abto
+from app.core.logger import JsonLogFormatter
 
 
 @pytest.fixture(autouse=True)
@@ -43,3 +46,15 @@ def forbid_live_http(mocker):
         'httpx2.HTTPTransport.handle_request',
         side_effect=AssertionError('Live HTTP is forbidden in unit tests'),
     )
+
+
+@pytest.fixture
+def stdout_logs(monkeypatch):
+    """Capture actual single-line output, including correlation in child tasks."""
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(JsonLogFormatter())
+    root = logging.getLogger()
+    monkeypatch.setattr(root, 'handlers', [*root.handlers, handler])
+    monkeypatch.setattr(root, 'level', logging.INFO)
+    return buffer

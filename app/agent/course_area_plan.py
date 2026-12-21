@@ -87,12 +87,16 @@ async def plan_course_areas(
     """
     trip = request.tripCondition
     city = destination.city_name or trip.destinationCity
-    fallback = (DayAreaPlan(base_city=city),) * trip.totalDays
+
+    def city_only(code: str) -> tuple[DayAreaPlan, ...]:
+        logger.info("Using city-only search", extra={"event": "course_area_fallback", "failure_code": code})
+        return (DayAreaPlan(base_city=city),) * trip.totalDays
+
     remaining = _PLANNING_TIMEOUT_SECONDS
     if deadline is not None:
         remaining = min(remaining, deadline - asyncio.get_running_loop().time() - _DRAFT_RESERVE_SECONDS)
     if remaining < _MIN_PLANNING_SECONDS:
-        return fallback
+        return city_only('insufficient_time')
 
     context = json.dumps({
         'destination': city,
@@ -130,17 +134,14 @@ async def plan_course_areas(
             for day in draft.days
             for label in (day.base_city, day.neighborhood)
         ):
-            logger.info('Course neighborhood plan unavailable: incomplete or invalid daily labels')
-            return fallback
+            return city_only('invalid_labels')
         if draft.scope == 'region':
             destination_key = normalize_place_name(city)
             if any(normalize_place_name(day.base_city) == destination_key for day in draft.days):
-                logger.info('Course neighborhood plan unavailable: missing city scope for a regional trip')
-                return fallback
+                return city_only('missing_city_scope')
         return tuple(
             DayAreaPlan(base_city=day.base_city if draft.scope == 'region' else city, neighborhood=day.neighborhood)
             for day in draft.days
         )
     except Exception as error:  # noqa: BLE001 - optional area planning must allow daily drafting
-        logger.info('Course neighborhood plan unavailable: error=%s', type(error).__name__)
-        return fallback
+        return city_only(type(error).__name__)

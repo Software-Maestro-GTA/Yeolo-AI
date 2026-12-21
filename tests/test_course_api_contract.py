@@ -15,6 +15,7 @@ import pytest
 
 from app.agent.tools.verified_maps import VerifiedMapsProvider
 from app.core.config import settings
+from app.core.logger import JsonLogFormatter
 from app.main import app
 from tests.test_course_graph import graph_dependencies as _graph_dependencies
 
@@ -152,6 +153,9 @@ async def test_production_endpoint_graph_and_serializer_emit_exact_public_contra
     assert response.headers["x-accel-buffering"] == "no"
     record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
     assert record.outcome == 'success' and record.status_code == 200
+    assert record.stage == 'deliver_course' and record.failure_code is None
+    metrics, = [r for r in caplog.records if getattr(r, 'event', None) == 'course_maps_summary']
+    assert metrics.maps_requests == len(searches) and metrics.maps_errors == 0
     assert record.request_id == response.headers['x-request-id']
     frames = parse_sse(response)
     assert len(frames) > 1 and frames[-1][0] == "complete"
@@ -221,11 +225,14 @@ async def test_pre_stream_authentication_error_matches_json_error_envelope(api_r
 
 
 @pytest.mark.asyncio
-async def test_pre_stream_server_configuration_error_matches_json_error_envelope(api_request, mocker):
+async def test_pre_stream_server_configuration_error_matches_json_error_envelope(api_request, mocker, caplog):
     mocker.patch.object(settings, "GOOGLE_MAPS_API_KEY", "")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post("/internal/ai/courses", json=api_request, headers={"X-Internal-Api-Key": API_KEY})
     assert response.status_code == 500
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
+    assert record.stage == "preflight" and record.error_status == 500
+    assert record.operation == "course_generation" and record.request_id == response.headers["x-request-id"]
     assert response.headers["content-type"].startswith("application/json")
     assert response.json() == {"status": 500, "message": "AI 코스 생성 설정을 확인할 수 없습니다.", "data": None}
 
@@ -246,5 +253,73 @@ async def test_post_stream_failure_closes_without_a_success_event(api_request, m
     assert "private diagnostic" not in response.text
     record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
     assert record.outcome == 'failure' and record.status_code == 200
-    assert record.failure_reason
+    entry = json.loads(JsonLogFormatter().format(record))
+    assert entry["service"] == "yeolo-ai" and entry["operation"] == "course_generation"
+    assert entry["failure_code"] == "RuntimeError" and entry["stage"] == "draft"
+    assert entry["draft_round"] == 1 and entry["error_status"] == 500
+    assert "private diagnostic" not in str(entry)
+    assert "course_nodes.py" in entry["exception"]
     assert record.exc_info and 'Traceback' in logging.Formatter().formatException(record.exc_info)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing_dinner", "maps_auth", "recovered"])
+async def test_cloudwatch_course_outcome_includes_graph_diagnostics(
+    api_request, graph_dependencies, mocker, stdout_logs, failure,
+):
+    """Exercise graph retries, HTTP 200 failures and correlation through JSON stdout."""
+    _, _, llm, draft, venues = graph_dependencies
+    dinner = next(c for c in draft.days[0].candidates if c.meal == "dinner")
+    if failure == "recovered":
+        retry = draft.model_copy(deep=True)
+        next(c for c in retry.days[0].candidates if c.meal == "dinner").name = "대체 식당"
+        llm.side_effect = [draft, retry]
+
+    def respond(outgoing):
+        name = json.loads(outgoing.content)["textQuery"].split(", ", 1)[0]
+        if name == dinner.name:
+            if failure == "maps_auth":
+                return httpx.Response(403, json={"error": "private maps detail"})
+            return httpx.Response(200, json={"places": []})
+        place_id = "replacement" if name == "대체 식당" else venues[name].place.placeId.removeprefix("places/")
+        return httpx.Response(200, json={"places": [{"id": place_id}]})
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as maps_client,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        mocker.patch(
+            "app.agent.course_graph.VerifiedMapsProvider",
+            side_effect=lambda **kwargs: VerifiedMapsProvider(client=maps_client, api_key="offline", **kwargs),
+        )
+        response = await client.post(
+            "/internal/ai/courses", json=api_request, headers={"X-Internal-Api-Key": API_KEY},
+        )
+
+    logs = [json.loads(line) for line in stdout_logs.getvalue().splitlines()]
+    events = [entry for entry in logs if entry.get("event")]
+    assert {entry["request_id"] for entry in events} == {response.headers["x-request-id"]}
+    assert all(entry["service"] == "yeolo-ai" and entry["operation"] == "course_generation" for entry in events)
+    assert all(secret not in stdout_logs.getvalue() for secret in (
+        API_KEY, api_request["userId"], dinner.name, "private maps detail",
+    ))
+    summary, = [entry for entry in events if entry["event"] == "request_completed"]
+    lookup = next(entry for entry in events if entry["event"] == "course_lookup_failures")
+    assert lookup["stage"] == "verify_places" and lookup["draft_round"] == 1
+    assert response.status_code == summary["status_code"] == 200
+    if failure == "recovered":
+        assert summary["outcome"] == "success" and summary["draft_round"] == 2
+        assert "failure_code" not in summary and "missing_slots" not in summary
+        assert "event: complete" in response.text
+        return
+
+    assert summary["outcome"] == "failure" and summary["level"] == "ERROR"
+    assert summary["error_status"] == 500 and "event: complete" not in response.text
+    if failure == "maps_auth":
+        assert summary["failure_code"] == "maps_unauthorized"
+        assert summary["stage"] == "verify_places" and summary["provider_status"] == 403
+    else:
+        assert lookup["lookup_failures"] == {"not_found": 1}
+        assert summary["failure_code"] == "meal_refill_exhausted"
+        assert summary["stage"] == "after_places" and summary["draft_round"] == 2
+        assert summary["missing_slots"] == [{"day": 1, "dinner": 1}]

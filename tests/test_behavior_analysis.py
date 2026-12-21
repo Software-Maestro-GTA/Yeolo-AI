@@ -215,7 +215,7 @@ async def test_summary_uses_korean_for_legacy_body_and_header_languages(mocker, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["provider", "schema", "timeout"])
-async def test_summary_failure_never_returns_partial_complete_or_reanalyzes(mocker, mock_env, valid_request_payload, failure):
+async def test_summary_failure_never_returns_partial_complete_or_reanalyzes(mocker, mock_env, valid_request_payload, failure, stdout_logs):
     from tests.test_behavior_evidence import full_profile, sse_events
 
     analysis = mocker.patch("app.services.behavior_service.generate_taste_profile", new_callable=AsyncMock, return_value=full_profile())
@@ -243,6 +243,13 @@ async def test_summary_failure_never_returns_partial_complete_or_reanalyzes(mock
     assert events[-1][1]["status"] == 500
     assert "private summary error" not in response.text
     assert "missing required fields" not in response.text
+    logs = [json.loads(line) for line in stdout_logs.getvalue().splitlines()]
+    entry, = [item for item in logs if item.get("event") == "request_completed"]
+    assert entry["operation"] == "taste_analysis" and entry["stage"] == "generate_summary"
+    assert entry["status_code"] == 200 and entry["error_status"] == 500
+    assert entry["failure_code"] == {"provider": "RuntimeError", "schema": "ValidationError", "timeout": "TimeoutError"}[failure]
+    assert "private summary error" not in stdout_logs.getvalue()
+    assert "missing required fields" not in stdout_logs.getvalue()
     analysis.assert_awaited_once()
     summary.assert_awaited_once()
     if failure == "timeout":
@@ -323,7 +330,8 @@ async def test_stream_boundary_hides_unexpected_error_details(mocker, mock_env, 
     assert 'private-provider-detail' not in response.text
     record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
     assert record.outcome == 'failure' and record.status_code == 200
-    assert record.failure_reason == 'private-provider-detail'
+    assert 'private-provider-detail' not in record.failure_reason
+    assert record.operation == 'taste_analysis'
     assert record.exc_info[1] is error
 
 

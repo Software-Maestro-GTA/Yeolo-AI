@@ -3,10 +3,24 @@
 import json
 import logging
 import sys
+import traceback
 from datetime import UTC, datetime
 
 from app.core.config import settings
 from app.core.request_logging import request_outcome
+
+
+def _safe_traceback(error: BaseException) -> str:
+    """Keep frame locations and cause types without SDK messages, notes or source text."""
+    lines = ['Traceback (most recent call last):']
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        for frame, line in traceback.walk_tb(error.__traceback__):
+            lines.append(f'  {frame.f_code.co_filename}:{line} in {frame.f_code.co_name}')
+        lines.append(type(error).__name__)
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return '\n'.join(lines)
 
 
 class JsonLogFormatter(logging.Formatter):
@@ -15,17 +29,28 @@ class JsonLogFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         payload = {
             'timestamp': datetime.fromtimestamp(record.created, UTC).isoformat(),
-            'level': record.levelname, 'logger': record.name, 'message': record.getMessage(),
+            'service': 'yeolo-ai', 'level': record.levelname, 'logger': record.name, 'message': record.getMessage(),
         }
         outcome = request_outcome.get()
         if outcome is not None:
             payload['request_id'] = outcome.request_id
+            if outcome.operation:
+                payload.update(operation=outcome.operation, stage=outcome.stage)
+                if outcome.draft_round:
+                    payload['draft_round'] = outcome.draft_round
         for field in ('event', 'request_id', 'method', 'path', 'status_code', 'duration_ms',
-                      'outcome', 'failure_reason', 'error_type'):
-            if hasattr(record, field):
-                payload[field] = getattr(record, field)
+                      'outcome', 'failure_reason', 'error_type', 'operation', 'stage', 'error_status',
+                      'failure_code', 'provider_status', 'draft_round', 'missing_slots', 'total_days',
+                      'day', 'attempt', 'lookup_failures', 'maps_requests', 'maps_errors'):
+            if field in record.__dict__:
+                value = record.__dict__[field]
+                if value is not None or field in ('failure_reason', 'error_type'):
+                    payload[field] = value
         if record.exc_info:
-            payload['exception'] = self.formatException(record.exc_info)
+            if payload.get('operation') and record.exc_info[1] is not None:
+                payload['exception'] = _safe_traceback(record.exc_info[1])
+            else:
+                payload['exception'] = self.formatException(record.exc_info)
         return json.dumps(payload, ensure_ascii=False)
 
 

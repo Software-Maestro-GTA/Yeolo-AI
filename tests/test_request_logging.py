@@ -1,7 +1,6 @@
 """Verify final request outcomes, JSON stdout and streaming transport failures."""
 
 import asyncio
-import io
 import json
 import logging
 
@@ -11,7 +10,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from httpx import ASGITransport, AsyncClient
 
-from app.core.logger import JsonLogFormatter
 from app.core.request_logging import (
     RequestLoggingMiddleware,
     record_stream_complete,
@@ -27,18 +25,6 @@ def logged_app():
     application.add_exception_handler(HTTPException, http_exception_handler)
     application.add_exception_handler(RequestValidationError, validation_exception_handler)
     return application
-
-
-@pytest.fixture
-def stdout_logs(monkeypatch):
-    """Capture actual single-line output, including correlation in child tasks."""
-    buffer = io.StringIO()
-    handler = logging.StreamHandler(buffer)
-    handler.setFormatter(JsonLogFormatter())
-    root = logging.getLogger()
-    monkeypatch.setattr(root, 'handlers', [*root.handlers, handler])
-    monkeypatch.setattr(root, 'level', logging.INFO)
-    return buffer
 
 
 def summaries(buffer):

@@ -108,7 +108,13 @@ async def stream_course_generation(
         metrics = getattr(provider, "metrics", None)
         if isinstance(metrics, MapsCostMetrics):
             try:
-                logger.info("Maps request cost summary: %s", metrics.snapshot())
+                snapshot = metrics.snapshot()
+                counts = snapshot["skus"].values()
+                logger.info("Maps request cost summary: %s", snapshot, extra={
+                    "event": "course_maps_summary",
+                    "maps_requests": sum(item["requests"] for item in counts),
+                    "maps_errors": sum(item["errors"] for item in counts),
+                })
             except Exception:  # noqa: BLE001 - diagnostic counters cannot discard a completed course
                 logger.warning("Maps request cost summary unavailable")
     if completed is not None:

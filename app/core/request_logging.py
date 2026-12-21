@@ -14,12 +14,24 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
+_OPERATIONS = {
+    '/internal/ai/courses': 'course_generation',
+    '/internal/ai/taste-profile/analysis': 'taste_analysis',
+    '/internal/ai/taste-profile/behavior': 'taste_analysis',
+}
+
 
 @dataclass
 class RequestOutcome:
     """Mutable outcome shared with child tasks belonging to one HTTP request."""
 
     request_id: str
+    operation: str | None = None
+    stage: str = 'preflight'
+    draft_round: int = 0
+    failure_code: str | None = None
+    missing_slots: list[dict[str, int]] | None = None
+    provider_status: int | None = None
     failure_reason: str | None = None
     error_type: str | None = None
     error_status: int = 500
@@ -30,22 +42,42 @@ class RequestOutcome:
 request_outcome: ContextVar[RequestOutcome | None] = ContextVar('request_outcome', default=None)
 
 
+def mark_stage(stage: str, *, draft_round: int | None = None) -> None:
+    """Share the current sequential processing stage across SSE and graph tasks."""
+    outcome = request_outcome.get()
+    if outcome is not None:
+        outcome.stage = stage
+        if draft_round is not None:
+            outcome.draft_round = draft_round
+
+
 def record_request_failure(
     error: Exception | None = None, *, reason: str | None = None,
     error_type: str | None = None, status_code: int = 500,
+    failure_code: str | None = None, missing_slots: list[dict[str, int]] | None = None,
+    provider_status: int | None = None,
 ) -> None:
     """Attach an internal failure to the current request without changing its response.
 
     Args:
         error: Original exception, retained for server-side traceback logging.
+        failure_code: Stable category for monitoring across individual failures.
+        missing_slots: Counts of unfilled visits per trip day, without place names.
+        provider_status: Upstream HTTP status, distinct from the SSE response.
         reason: Diagnostic message; request bodies and credentials must be omitted.
         error_type: Failure category when no exception is available.
         status_code: Logical failure status, including failures after HTTP 200.
     """
     outcome = request_outcome.get()
     if outcome is not None:
-        outcome.failure_reason = reason or (str(error) if error else '') or 'Request failed'
         outcome.error_type = error_type or (type(error).__name__ if error else 'RequestError')
+        outcome.failure_code = failure_code or outcome.error_type
+        outcome.missing_slots = missing_slots
+        outcome.provider_status = provider_status
+        # SDK exception messages can include entire responses or credentials.
+        if outcome.operation and error is not None and not reason:
+            reason = outcome.error_type
+        outcome.failure_reason = reason or (str(error) if error else '') or 'Request failed'
         outcome.error_status = status_code
         outcome.exception = error
 
@@ -75,7 +107,8 @@ class RequestLoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
-        outcome = RequestOutcome(request_id=uuid4().hex)
+        path = scope['path'].removeprefix(scope.get('root_path', ''))
+        outcome = RequestOutcome(request_id=uuid4().hex, operation=_OPERATIONS.get(path))
         token = request_outcome.set(outcome)
         started = perf_counter()
         status_code = 500
@@ -107,10 +140,12 @@ class RequestLoggingMiddleware:
         try:
             await self.app(scope, receive, send_logged)
         except asyncio.CancelledError:
-            record_request_failure(reason='Request cancelled or client disconnected', error_type='CancelledError')
+            if outcome.failure_reason is None:
+                record_request_failure(reason='Request cancelled or client disconnected', error_type='CancelledError')
             raise
         except Exception as error:
-            record_request_failure(error)
+            if outcome.failure_reason is None:
+                record_request_failure(error)
             if response_started:
                 raise
             response = JSONResponse(status_code=500, content={
@@ -143,7 +178,11 @@ class RequestLoggingMiddleware:
                                'method': scope['method'], 'path': scope['path'],
                                'status_code': status_code, 'duration_ms': round((perf_counter() - started) * 1000, 2),
                                'outcome': 'failure' if failed else 'success',
-                               'failure_reason': outcome.failure_reason, 'error_type': outcome.error_type},
+                               'failure_reason': outcome.failure_reason, 'error_type': outcome.error_type,
+                               'failure_code': outcome.failure_code, 'error_status': outcome.error_status if failed else None,
+                               'operation': outcome.operation, 'stage': outcome.stage if outcome.operation else None,
+                               'draft_round': outcome.draft_round or None, 'missing_slots': outcome.missing_slots,
+                               'provider_status': outcome.provider_status},
                         exc_info=(type(error), error, error.__traceback__) if error else None,
                     )
             finally:

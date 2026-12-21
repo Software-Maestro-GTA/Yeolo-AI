@@ -51,37 +51,79 @@ SQLite에는 사용자·국가·도시별로 최근 14일 동안 생성한 코�
 AI 컨테이너의 stdout을 CloudWatch Logs로 전달해야 합니다. 이 저장소에는 클러스터 로그 수집기 설정이 포함되어 있지 않습니다.
 기본 Container Insights 구성의 애플리케이션 로그 그룹은 `/aws/containerinsights/<cluster-name>/application`입니다.
 
-`LOG_LEVEL=INFO`에서 요청 종료 시 `event=request_completed` 로그가 한 번 기록됩니다.
-`request_id`는 응답의 `X-Request-ID` 헤더와 같으며, 처리 중 발생한 애플리케이션 로그에도 연결됩니다.
-정상 헬스체크(`/`, `/health`, `/healthz`)의 요청 요약은 생략합니다.
+`LOG_LEVEL=INFO`에서 요청이 끝나면 `event=request_completed`를 한 번 기록합니다.
+`service=yeolo-ai`로 같은 로그 그룹의 다른 서비스와 구분합니다.
+응답 헤더 `X-Request-ID`와 같은 `request_id`로 그래프와 외부 API 진단 로그를 연결합니다.
+정상 헬스체크(`/`, `/health`, `/healthz`)는 집계에서 생략합니다.
 
-| 필드                           | 내용                                      |
-| ------------------------------ | ----------------------------------------- |
-| `method`, `path`               | HTTP 메서드와 요청 경로(쿼리 문자열 제외) |
-| `status_code`                  | 실제 HTTP 응답 상태 코드                  |
-| `duration_ms`                  | 스트림 전송을 포함한 전체 처리 시간       |
-| `outcome`                      | `success` 또는 `failure`                  |
-| `failure_reason`, `error_type` | 실패 사유와 유형(성공 시 null)            |
-| `exception`                    | 예외 발생 시 원인 체인과 스택 트레이스    |
+| 필드 | 의미 |
+| --- | --- |
+| `operation`, `stage` | `course_generation` 또는 `taste_analysis`와 마지막 처리 단계 |
+| `method`, `path`, `duration_ms` | 요청 메서드, 쿼리 문자열을 제외한 경로, 스트림 전송까지 걸린 시간 |
+| `status_code`, `error_status`, `provider_status` | 실제 HTTP 상태, 실패 시 내부 상태, 확인된 외부 API 상태 |
+| `outcome`, `failure_code` | 최종 성공 또는 실패, 실패를 집계하는 코드 |
+| `failure_reason`, `error_type`, `exception` | 실패 설명과 예외 유형, 예외 발생 시 호출 위치와 원인 체인 |
+| `draft_round`, `missing_slots` | 1부터 시작하는 후보 생성 회차, 방문지 확보 실패 시 일차별 부족한 장소 수 |
 
-일반 응답은 HTTP 400 이상을 실패로 기록합니다. SSE는 `complete` 이벤트와 응답 전송이 완료되어야 성공이며,
-HTTP 200이어도 생성 실패·취소·`complete` 없는 종료는 `outcome=failure`로 기록합니다.
-클라이언트 오류는 WARNING, 서버·스트림 오류는 ERROR, 성공은 INFO로 기록합니다.
-내부 예외 정보는 서버 로그에 남기며 기존 HTTP/SSE 응답 형식은 유지합니다.
-요청 요약에는 요청 본문과 인증 헤더를 기록하지 않습니다.
+SSE는 `complete` 이벤트와 전송이 모두 끝나야 성공입니다. 예를 들어 2일차 저녁 식당을 한 번 보충한 뒤에도
+확인하지 못하면 `status_code=200`, `error_status=500`, `stage=after_places`,
+`failure_code=meal_refill_exhausted`, `missing_slots=[{"day":2,"dinner":1}]`로 남습니다.
+`maps_unauthorized`는 지도 인증 실패, `insufficient_places`는 필수 장소 부족을 뜻합니다.
+취향 분석은 `analyze_profile`과 `generate_summary`로 구분합니다.
+두 기능의 요청 요약은 인증 헤더나 요청 본문을 기록하지 않고, 예외 스택에는 외부 응답 원문 대신 예외 유형과 호출 위치를 남깁니다.
 
-CloudWatch Logs Insights에서 AI 애플리케이션 로그를 선택하고 다음 쿼리로 실패를 확인합니다.
+### CloudWatch Logs Insights에서 실패 추적
+
+배포 후 AI 컨테이너 로그 그룹에서 아래 쿼리를 실행합니다. 공통 필터에 `and operation = "course_generation"`을 추가하면 코스만 볼 수 있습니다.
+입력 오류 등 4xx까지 보려면 `error_status >= 500` 조건을 제거합니다.
 
 ```text
-fields @timestamp, request_id, method, path, status_code, duration_ms, failure_reason, error_type
-| filter event = "request_completed" and outcome = "failure"
+fields @timestamp, request_id, operation, stage, failure_code, status_code, error_status, provider_status, draft_round, duration_ms, failure_reason, @message
+| filter service = "yeolo-ai" and event = "request_completed" and outcome = "failure" and error_status >= 500
 | sort @timestamp desc
 | limit 100
 ```
 
-Fluent Bit이 JSON 문자열을 `log` 필드에 보관하는 구성에서는 먼저 `fields jsonParse(log) as appLog`를 추가하고
-위 필드를 `appLog.event`, `appLog.outcome` 등으로 조회합니다. 특정 요청의 관련 로그는 `request_id`로 검색합니다.
-SSE 실패는 HTTP 상태만으로 구분할 수 없으므로 실패 집계·알림에서도 `outcome`을 사용합니다.
+특정 요청의 응답 헤더 또는 위 결과의 ID로 전체 흐름을 조회합니다.
+
+```text
+fields @timestamp, level, event, stage, draft_round, day, attempt, provider_status, @message
+| filter service = "yeolo-ai" and request_id = "여기에-요청-ID-입력"
+| sort @timestamp asc
+```
+
+- `course_area_fallback`은 동네 계획을 얻지 못해 도시 단위 검색을 사용한 이유를 보여 줍니다.
+- `course_draft_failed`는 일차(`day`)와 해당 회차 안의 시도 번호(`attempt`), 외부 오류 유형을 기록합니다.
+- `course_lookup_failures`는 이번 회차의 지도 검색 실패 건수를 원인별로, `course_maps_summary`는 요청 전체의 지도 호출 수와 통신·응답 처리 오류 수를 기록합니다. 검색 결과가 빈 경우에도 HTTP 요청 자체는 성공할 수 있습니다.
+
+중간 실패 후 복구된 요청을 중복 집계하지 않도록 최종 요약으로만 5분별 코스 실패 추이를 확인합니다.
+
+```text
+filter service = "yeolo-ai" and operation = "course_generation" and event = "request_completed" and outcome = "failure" and error_status >= 500
+| stats count(*) as failures by bin(5m), stage, failure_code
+```
+
+Fluent Bit이 JSON을 문자열 `log`에 넣는다면 [jsonParse](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/CWL_QuerySyntax-operations-functions.html)를 사용합니다.
+
+```text
+fields jsonParse(log) as ai
+| filter ai.service = "yeolo-ai" and ai.event = "request_completed" and ai.outcome = "failure"
+| display @timestamp, ai.operation, ai.request_id, ai.stage, ai.failure_code, ai.error_status, log
+| sort @timestamp desc
+```
+
+### 코스 생성 실패 알림 예시
+
+최상위 JSON 필드로 수집되는 로그 그룹에서 [CloudWatch 지표 필터](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/FilterAndPatternSyntax.html)를 구성할 때 아래 패턴을 사용합니다.
+`log` 안에 문자열로 저장되면 먼저 수집기에서 JSON을 파싱하고 실제 로그 샘플로 필터를 테스트합니다.
+
+```text
+{ ($.service = "yeolo-ai") && ($.operation = "course_generation") && ($.event = "request_completed") && ($.outcome = "failure") && ($.error_status >= 500) }
+```
+
+예를 들어 지표 `Yeolo/AI`의 `CourseGenerationFailures`에 일치 건당 1을 기록하고, 5분간 합계가 1 이상이면 경보를 보내도록 설정할 수 있습니다.
+취소 및 전송 중단도 포함하므로 운영 상황에 맞춰 임계값을 조정합니다. 수집기와 지표 필터, 경보 및 알림 대상은 배포 환경에서 별도로 설정합니다.
+프로세스 강제 종료처럼 최종 로그를 남길 수 없는 경우에는 컨테이너 재시작·종료 원인도 확인합니다.
 
 ## 테스트
 

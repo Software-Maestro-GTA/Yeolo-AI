@@ -34,6 +34,11 @@ from app.services.place_categories import CandidateCategory
 class CourseGenerationError(ValueError):
     """Insufficient matched visits remain after the bounded recovery attempts."""
 
+    def __init__(self, message: str, *, code: str, missing_slots: list[dict[str, int]]) -> None:
+        super().__init__(message)
+        self.code = code
+        self.missing_slots = missing_slots
+
 
 class Candidate(NamedPlaceCandidate):
     """Internal proposal; contains no invented map facts or arrival times."""

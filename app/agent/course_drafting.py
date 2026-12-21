@@ -340,12 +340,13 @@ async def draft_candidates(
                 except Exception as error:
                     provider_error = _draft_api_error(error)
                     logger.warning(
-                        "Course daily draft failed: day=%d attempt=%d error=%s code=%s elapsed=%.2f",
-                        index + 1,
-                        attempt + 1,
-                        type(error).__name__,
-                        provider_error.status_code if provider_error is not None else None,
-                        asyncio.get_running_loop().time() - started,
+                        "Course daily draft failed",
+                        extra={
+                            "event": "course_draft_failed", "day": index + 1, "attempt": attempt + 1,
+                            "error_type": type(error).__name__,
+                            "provider_status": provider_error.status_code if provider_error is not None else None,
+                            "duration_ms": round((asyncio.get_running_loop().time() - started) * 1000, 2),
+                        },
                     )
                     if not _recoverable_draft(error):
                         raise

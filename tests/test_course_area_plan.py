@@ -38,7 +38,7 @@ def destination() -> Destination:
 
 
 @pytest.mark.asyncio
-async def test_short_deadline_uses_requested_city_without_opening_sdk(planning_request, destination, mocker):
+async def test_short_deadline_uses_requested_city_without_opening_sdk(planning_request, destination, mocker, stdout_logs):
     sdk = mocker.patch.object(course_area_plan, 'get_abto')
 
     result = await plan_course_areas(
@@ -47,6 +47,9 @@ async def test_short_deadline_uses_requested_city_without_opening_sdk(planning_r
 
     assert result == (DayAreaPlan(base_city='요크'),) * 2
     sdk.assert_not_called()
+    entries = [json.loads(line) for line in stdout_logs.getvalue().splitlines()]
+    fallback, = [entry for entry in entries if entry.get("event") == "course_area_fallback"]
+    assert fallback["failure_code"] == "insufficient_time"
 
 
 @pytest.mark.asyncio

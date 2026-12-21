@@ -36,9 +36,6 @@ async def analyze_behavior_api(
     """전처리된 이미지 메타데이터 리스트를 기반으로 사용자의 여행 성향(Taste Profile)을 추출하여 SSE 스트림으로 반환합니다. (API-AI-1)"""
     # 1. 인증 헤더 검증
     if x_internal_api_key != settings.INTERNAL_API_KEY:
-        logger.warning(
-            f"Unauthorized access attempt to /internal/ai/taste-profile/analysis for userId={request.userId}"
-        )
         return JSONResponse(
             status_code=status.HTTP_401_UNAUTHORIZED,
             content={"status": 401, "message": "내부 인증 실패", "data": None},
@@ -47,9 +44,6 @@ async def analyze_behavior_api(
     # 2. 데이터 유효성 검사 (데이터 부족 예외 처리)
     statistics = build_behavior_statistics(request.items)
     if not statistics["validPhotoCount"]:
-        logger.warning(
-            f"Behavior analysis requested with no valid items for userId={request.userId}"
-        )
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={
@@ -75,9 +69,7 @@ async def analyze_behavior_api(
             content={"status": error.status_code, "message": error.detail, "data": None},
         )
 
-    logger.info(
-        f"Behavior analysis request received for userId={request.userId} with {len(request.items)} items"
-    )
+    logger.info("Taste analysis started", extra={"event": "request_started"})
 
     # 3. SSE 비동기 스트리밍 발생
     async def sse_generator():
@@ -92,18 +84,18 @@ async def analyze_behavior_api(
             error_data = {"status": 400, "message": str(error)}
             yield f"event: error\ndata: {json.dumps(error_data, ensure_ascii=False)}\n\n"
         except HTTPException as e:
-            record_request_failure(e, reason=str(e.detail), status_code=e.status_code)
-            logger.warning(
-                f"HTTPException in behavior stream for userId={request.userId} -> Code {e.status_code}: {e.detail}"
-            )
             message = e.detail
             if e.status_code >= 500:
                 message = ANALYSIS_TIMEOUT_MESSAGE if e.detail == ANALYSIS_TIMEOUT_MESSAGE else ANALYSIS_ERROR_MESSAGE
+            cause = e.__cause__
+            record_request_failure(
+                e, reason=message, status_code=e.status_code,
+                failure_code=type(cause).__name__ if cause else None,
+            )
             error_data = {"status": e.status_code, "message": message}
             yield f"event: error\ndata: {json.dumps(error_data, ensure_ascii=False)}\n\n"
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - report sanitized stream failures once
             record_request_failure(error)
-            logger.exception(f"Error in behavior stream for userId={request.userId}")
             error_data = {
                 "status": 500,
                 "message": ANALYSIS_ERROR_MESSAGE,

@@ -40,6 +40,7 @@ from app.agent.tools.verified_maps import (
     VerifiedPlace,
 )
 from app.core.config import settings
+from app.core.request_logging import mark_stage
 from app.schemas.course import (
     CourseSchema,
     DayItinerarySchema,
@@ -294,6 +295,7 @@ class CourseGraphNodes:
     async def prepare(self, state: CourseState) -> dict:
         """Normalize the destination and load optional course history."""
         request = state["request"]
+        mark_stage("prepare")
         _progress("prepare", language=request.language)
         destination = await self.provider.resolve_destination(
             request.tripCondition.destinationCountry,
@@ -319,6 +321,7 @@ class CourseGraphNodes:
     async def plan_areas(self, state: CourseState) -> dict:
         """Set a complete geography plan once, before any daily generation."""
         request, destination = state["request"], state["destination"]
+        mark_stage("plan_areas")
         _progress("plan_areas", language=request.language)
         plan = await plan_course_areas(
             request, destination,
@@ -336,6 +339,7 @@ class CourseGraphNodes:
     async def draft(self, state: CourseState) -> dict:
         """Generate only incomplete dates and retain model successes after partial failure."""
         request = state["request"]
+        mark_stage("draft", draft_round=state["attempt"] + 1)
         _progress("draft", language=request.language)
         selected = state["selected_by_day"]
         completed = state["completed_days"]
@@ -499,6 +503,7 @@ class CourseGraphNodes:
     async def verify_places(self, state: CourseState) -> dict:
         """Resolve only unfinished slots and preserve each committed date."""
         request = state["request"]
+        mark_stage("verify_places")
         _progress("verify_places", language=request.language)
         selected = {
             index: list(visits) for index, visits in state["selected_by_day"].items()
@@ -544,6 +549,14 @@ class CourseGraphNodes:
             if deadline is not None
             else None,
         )
+        failures = Counter(
+            result.kind if isinstance(result, MapsProviderError) else type(result).__name__
+            for result in results if isinstance(result, Exception)
+        )
+        if failures:
+            logger.info("Some place lookups failed", extra={
+                "event": "course_lookup_failures", "lookup_failures": dict(failures),
+            })
         for key, result in zip(queries, results, strict=True):
             if isinstance(result, VerifiedPlace):
                 identifier = _canonical_id(result.place.placeId)
@@ -628,13 +641,25 @@ class CourseGraphNodes:
         self, state: CourseState
     ) -> Literal["draft", "resolve_anchors"]:
         """Continue only unfinished dates or accept a viable shorter itinerary."""
+        mark_stage("after_places")
         days = state["request"].tripCondition.totalDays
         if len(state["completed_days"]) == days:
             return "resolve_anchors"
-        for index in state.get("meal_refill_days", set()):
+
+        def shortage(message: str, code: str) -> CourseGenerationError:
+            slots = []
+            for day in range(days):
+                missing = _missing_roles(state["selected_by_day"].get(day, []))
+                if "none" in missing:
+                    missing["sightseeing"] = missing.pop("none")
+                if missing:
+                    slots.append({"day": day + 1, **missing})
+            return CourseGenerationError(message, code=code, missing_slots=slots)
+
+        for index in sorted(state.get("meal_refill_days", set())):
             missing = _missing_roles(state["selected_by_day"].get(index, []))
             if {"lunch", "dinner"}.intersection(missing):
-                raise CourseGenerationError(f"{index + 1}일차의 식사 장소를 보충 후에도 확인하지 못했습니다.")
+                raise shortage(f"{index + 1}일차의 식사 장소를 보충 후에도 확인하지 못했습니다.", "meal_refill_exhausted")
         remaining = (
             state.get("deadline", float("inf")) - asyncio.get_running_loop().time()
         )
@@ -648,8 +673,8 @@ class CourseGraphNodes:
             for index in range(days)
         ):
             return "resolve_anchors"
-        raise CourseGenerationError(
-            "일부 날짜에 방문할 장소와 식사 장소를 확보하지 못했습니다."
+        raise shortage(
+            "일부 날짜에 방문할 장소와 식사 장소를 확보하지 못했습니다.", "insufficient_places"
         )
 
     async def finalize(self, state: CourseState) -> dict:
@@ -662,6 +687,7 @@ class CourseGraphNodes:
             optional anchor could not be identified for display.
         """
         request = state["request"]
+        mark_stage("finalize")
         _progress("finalize", language=request.language)
         trip = request.tripCondition
         days = []
@@ -740,6 +766,7 @@ class CourseGraphNodes:
     async def resolve_anchors(self, state: CourseState) -> dict:
         """Resolve proposed airport endpoints and nightly stays through Text Search."""
         request = state["request"]
+        mark_stage("resolve_anchors")
         _progress("anchors", language=request.language)
         candidates = state.get("anchor_candidates", {})
         first = candidates.get(0)
@@ -777,6 +804,7 @@ class CourseGraphNodes:
             asyncio.CancelledError: Caller cancellation propagates after cleanup.
         """
         request = state["request"]
+        mark_stage("generate_place_copy")
         _progress("generate_place_copy", language=request.language)
         report = DisplayDiagnostics("place_copy")
         now = asyncio.get_running_loop().time()
@@ -794,6 +822,7 @@ class CourseGraphNodes:
 
     async def finalize_course(self, state: CourseState) -> dict:
         """Disclose estimated and missing travel amounts and return the course."""
+        mark_stage("finalize_course")
         request, course = state["request"], state["course"]
         transport, lodging = _travel_amounts(state)
         estimate_groups = (("transport", transport), ("lodging", lodging))

@@ -9,10 +9,17 @@ from contextlib import aclosing, suppress
 from datetime import date, timedelta
 
 from fastapi import HTTPException
+from openai import APIStatusError
 
 from app.agent.course_graph import stream_course_generation
+from app.agent.course_state import CourseGenerationError
+from app.agent.tools.verified_maps import MapsProviderError
 from app.core.config import settings
-from app.core.request_logging import record_request_failure, record_stream_complete
+from app.core.request_logging import (
+    mark_stage,
+    record_request_failure,
+    record_stream_complete,
+)
 from app.schemas.course import CourseRequestSchema
 from app.services.course_history import CourseHistory
 from app.services.course_localization import progress_message
@@ -58,6 +65,7 @@ async def generate_course_service(request: CourseRequestSchema) -> AsyncGenerato
         })
 
         async def produce() -> None:
+            mark_stage("initialize_graph")
             try:
                 async with aclosing(stream_course_generation(request, deadline=deadline)) as source:
                     async for item in source:
@@ -65,8 +73,18 @@ async def generate_course_service(request: CourseRequestSchema) -> AsyncGenerato
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - sanitize the provider boundary
-                record_request_failure(error)
-                logger.error('Course generation failed after stream start: %s', type(error).__name__)
+                if isinstance(error, CourseGenerationError):
+                    record_request_failure(
+                        error, reason=str(error), failure_code=error.code, missing_slots=error.missing_slots,
+                    )
+                elif isinstance(error, MapsProviderError):
+                    record_request_failure(
+                        error, failure_code=f'maps_{error.kind}', provider_status=error.status_code,
+                    )
+                elif isinstance(error, APIStatusError):
+                    record_request_failure(error, provider_status=error.status_code)
+                else:
+                    record_request_failure(error)
                 await queue.put(failure_event)
             finally:
                 # Wake the reader even on cancellation, without blocking on a
@@ -93,13 +111,13 @@ async def generate_course_service(request: CourseRequestSchema) -> AsyncGenerato
                             raise
                         # Internal generation cancellation must close the SSE
                         # response, while client cancellation still propagates.
-                        logger.error('Course generation cancelled before stream completion')
                         record_request_failure(reason='Course generation cancelled before stream completion', error_type='CancelledError')
                         item = failure_event
                 if item is finished:
                     break
                 event, payload = item
                 if event == 'complete':
+                    mark_stage('deliver_course')
                     record_stream_complete()
                 yield f'event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n'
                 if terminal:
