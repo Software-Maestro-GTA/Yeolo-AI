@@ -455,6 +455,8 @@ async def test_analysis_then_summary_pipeline_over_real_sdk_wire(offline_wire, m
         context = body['messages'][-1]['content'].split('\n', 1)[1]
         summary_contexts.append(json.loads(context))
         draft = draft_for(context)
+        for row, name in zip(draft.types, ('카페를 찾아서', '전시가 있는 하루', '상점 구경'), strict=True):
+            row.typeName = name
         return completion(draft.model_dump())
 
     clients = offline_wire(respond)
@@ -469,10 +471,10 @@ async def test_analysis_then_summary_pipeline_over_real_sdk_wire(offline_wire, m
     assert set(result) == {'tasteProfile', 'summary'}
     assert result['tasteProfile']['companionType'] == 'solo'
     assert result['summary']['types'] == [{
-        'typeCode': code, 'typeName': f'{label} · {visits if sparse else 3}회',
+        'typeCode': code, 'typeName': label,
         'lowName': '가끔', 'highName': '자주', 'score': 50 if sparse else 100,
-    } for code, label, visits in (
-        ('CAFE_DESSERT', '카페·디저트', 2), ('CULTURE', '문화·예술 관람', 2), ('SHOPPING', '쇼핑', 1),
+    } for code, label in (
+        ('CAFE_DESSERT', '카페를 찾아서'), ('CULTURE', '전시가 있는 하루'), ('SHOPPING', '상점 구경'),
     )]
     assert result['summary']['recommendCity']['countryName'] == '슬로베니아'
     assert result['summary']['recommendCity']['cityName'] == '류블랴나'

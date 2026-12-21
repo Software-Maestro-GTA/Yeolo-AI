@@ -18,7 +18,7 @@ GeneratedHashtag = Annotated[str, Field(
 SummaryTypeCode = Literal[
     "CAFE_DESSERT", "CULTURE", "BEACH", "OUTDOOR", "NATURE",
     "FOOD", "SHOPPING", "NIGHTLIFE", "WELLNESS", "EXPERIENCE", "HISTORY",
-    "PLACE_EXPLORATION", "AREA_DIVERSITY", "ACTIVITY_TIME", "DAY_NIGHT",
+    "SIGHTSEEING", "PLACE_EXPLORATION", "AREA_DIVERSITY", "ACTIVITY_TIME", "DAY_NIGHT",
     "RECORD_PLACES", "RECORD_DAYS", "RECORD_PHOTOS",
 ]
 
@@ -30,10 +30,10 @@ class SummaryModel(BaseModel):
 
 
 class SummaryTypeCopy(SummaryModel):
-    """The summary model echoes the three server-selected rows."""
+    """One candidate chosen and named by the model, keyed to server evidence."""
 
     typeCode: SummaryTypeCode = Field(..., description="입력에 제공된 유형 코드")
-    typeName: str = Field(..., min_length=1, max_length=24, description="입력에 제공된 표시 이름")
+    typeName: str = Field(..., min_length=1, max_length=24, description="장소 근거를 살려 직접 지은 짧은 한국어 여행 취향 이름")
 
 
 class SummaryType(SummaryTypeCopy):
@@ -105,7 +105,7 @@ class TasteSummaryDraft(SummaryCopy):
         description="서로 다른 한국어 해시태그 3~4개. # 뒤 한글·숫자·밑줄 1~4자, 공백과 영문 금지",
         examples=[["#미식탐방", "#쇼핑투어", "#자연풍경"]],
     )
-    types: list[SummaryTypeCopy] = Field(..., min_length=SUMMARY_TYPE_COUNT, max_length=SUMMARY_TYPE_COUNT, description="입력의 화면 항목 정확히 3개를 각 1회 사용")
+    types: list[SummaryTypeCopy] = Field(..., min_length=SUMMARY_TYPE_COUNT, max_length=SUMMARY_TYPE_COUNT, description="입력 후보에서 서로 다른 유형 세 개를 골라 표시 순서대로 작성")
     recommendCity: CityRecommendation = Field(..., description="취향에 맞게 직접 추천한 국가·도시·이유")
 
 

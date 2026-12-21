@@ -220,12 +220,21 @@ async def test_summary_failure_never_returns_partial_complete_or_reanalyzes(mock
 
     analysis = mocker.patch("app.services.behavior_service.generate_taste_profile", new_callable=AsyncMock, return_value=full_profile())
     cleaned_up = asyncio.Event()
+    timeouts: list[asyncio.Timeout] = []
+
+    def track_timeout(deadline: float) -> asyncio.Timeout:
+        scope = asyncio.timeout_at(deadline)
+        timeouts.append(scope)
+        return scope
 
     async def fail_summary(*_args, **_kwargs):
         if failure == "provider":
             raise RuntimeError("private summary error")
         if failure == "schema":
             return {"intro": "missing required fields"}
+        # Expire the real deadline only after summary inference has started.
+        # A short wall-clock budget can expire during profile analysis on CI.
+        timeouts[-1].reschedule(asyncio.get_running_loop().time())
         try:
             await asyncio.Event().wait()
         finally:
@@ -233,7 +242,8 @@ async def test_summary_failure_never_returns_partial_complete_or_reanalyzes(mock
 
     summary = mocker.patch("app.services.behavior_service.generate_taste_summary", side_effect=fail_summary)
     if failure == "timeout":
-        mocker.patch("app.core.config.settings.TASTE_ANALYSIS_TIMEOUT_SECONDS", 0.05)
+        service_asyncio = mocker.patch("app.services.behavior_service.asyncio", wraps=asyncio)
+        service_asyncio.timeout_at.side_effect = track_timeout
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await asyncio.wait_for(client.post("/internal/ai/taste-profile/analysis", json=valid_request_payload,
                                      headers={"X-Internal-Api-Key": TEST_API_KEY}), timeout=2)
@@ -253,6 +263,9 @@ async def test_summary_failure_never_returns_partial_complete_or_reanalyzes(mock
     analysis.assert_awaited_once()
     summary.assert_awaited_once()
     if failure == "timeout":
+        assert len(timeouts) == 2
+        assert not timeouts[0].expired() and timeouts[1].expired()
+        assert service_asyncio.timeout_at.call_args_list[0] == service_asyncio.timeout_at.call_args_list[1]
         assert cleaned_up.is_set()
 
 
