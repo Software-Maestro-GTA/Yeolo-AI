@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import runpy
 from uuid import UUID
 
 import httpx
@@ -14,6 +15,7 @@ from openai import APIStatusError
 from pydantic import ValidationError
 
 from app.agent import course_drafting, taste_profile_chains
+from app.agent.course_area_plan import DayAreaPlan
 from app.core.config import settings
 from app.core.llm import get_abto
 from app.schemas.course import CourseRequestSchema
@@ -33,7 +35,7 @@ def output_for(operation):
         }
     if operation == 'candidates':
         return {'title': '서울 여행', 'days': [
-            {'candidates': [{'name': '국립중앙박물관'}, {'name': '서울숲'}]},
+            {'candidates': [{'name': '국립중앙박물관', 'category': 'CULTURE'}, {'name': '서울숲', 'category': 'NATURE'}]},
         ]}
     output = {
         name: dict.fromkeys(TasteProfileAnalysisOutput.model_fields[name].annotation.model_fields, 3)
@@ -47,7 +49,7 @@ def output_for(operation):
 def completion(output):
     return httpx.Response(200, headers={'x-abto-request-id': 'offline-request'}, json={
         'id': 'chatcmpl-offline', 'object': 'chat.completion', 'created': 0,
-        'model': 'gemini-3.8-flash',
+        'model': 'offline-model',
         'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': json.dumps(output)}, 'finish_reason': 'stop'}],
         'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15},
     })
@@ -63,7 +65,7 @@ async def invoke(operation, user_id=USER_ID):
         'tripCondition': {'destinationCountry': '대한민국', 'destinationCity': '서울',
                           'startDate': '2026-10-17', 'totalDays': 1, 'budget': 900000},
     })
-    return await course_drafting._draft_day_candidates(request, [], day_index=0, seed='offline')
+    return await course_drafting._draft_day_candidates(request, day_index=0, seed='offline')
 
 
 @pytest.fixture
@@ -88,11 +90,19 @@ def offline_wire(mocker):
     return install
 
 
+def test_default_gemini_model_and_thinking_level(monkeypatch, mocker):
+    mocker.patch('dotenv.load_dotenv')
+    monkeypatch.delenv('GEMINI_MODEL_NAME', raising=False)
+    monkeypatch.delenv('GEMINI_THINKING_LEVEL', raising=False)
+    defaults = runpy.run_path('app/core/config.py')['settings']
+    assert defaults.GEMINI_MODEL_NAME == 'gemini-4-hydrogen'
+    assert defaults.GEMINI_THINKING_LEVEL == 'low'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation', ['taste', 'summary', 'candidates'])
-async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(operation, offline_wire, mocker):
+async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(operation, offline_wire):
     requests = []
-    mocker.patch.object(settings, 'GEMINI_MODEL_NAME', 'gemini-3.8-flash')
     def respond(request):
         requests.append(request)
         return completion(output_for(operation))
@@ -110,7 +120,8 @@ async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(o
     assert request.headers['x-abto-feature-id'] == FEATURES[operation]
     assert request.extensions['timeout']['read'] == 60.
     body = json.loads(request.content)
-    assert body['model'] == 'gemini-3.8-flash'
+    assert body['model'] == settings.GEMINI_MODEL_NAME
+    assert body['reasoning_effort'] == 'low'
     assert body['stream'] is False
     assert body['response_format']['type'] == 'json_schema'
     assert body['response_format']['json_schema']['schema']['properties']
@@ -142,40 +153,71 @@ async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(o
     allowed = {'model', 'messages', 'stream', 'response_format', 'max_completion_tokens', 'reasoning_effort'}
     assert set(body) <= allowed
     if operation == 'candidates':
-        assert body['reasoning_effort'] == 'low'
         assert body['max_completion_tokens'] == 5000
-        candidate_schema = body['response_format']['json_schema']['schema']
+        response_schema = body['response_format']['json_schema']
+        assert response_schema['name'] == 'CourseDraft'
+        assert response_schema['strict'] is False
+        candidate_schema = response_schema['schema']
+        assert not re.search(
+            r'"(?:minItems|maxItems|minLength|maxLength|minimum|maximum|exclusiveMinimum|exclusiveMaximum|pattern)"\s*:',
+            json.dumps(candidate_schema),
+        )
         assert 'reason' not in candidate_schema['properties']
-        assert 'reason' not in candidate_schema['$defs']['Candidate']['properties']
+        proposal = candidate_schema['$defs']['Candidate']
+        assert set(proposal['properties']) == {
+            'name', 'display_name', 'category', 'stay_minutes', 'cost', 'meal',
+        }
+        assert 'category' in proposal['required']
+        codes = {'FOOD', 'CAFE', 'SPOT', 'CULTURE', 'NATURE', 'ACTIVITY', 'NIGHTLIFE'}
+        assert set(proposal['properties']['category']['enum']) == codes
+        assert proposal['properties']['display_name']['type'] == 'string'
         messages = ' '.join(message['content'] for message in body['messages'])
+        assert all(code in messages for code in codes)
+        assert not any(field in messages for field in ('planned_area', 'budget_tier', 'experiences', 'english_name'))
         assert 'reason은 25자' not in messages and '코드에서 재구성' not in messages
         assert 'reason이나 memo를 작성하지 마세요' in messages
         assert 'language: ko' in messages and 'language: en-US' not in messages
         assert '제목, 태그는 항상 한국어로 작성하세요' in messages
+        assert 'anchor_candidates' not in candidate_schema['properties']
+        assert 'anchor_candidates' in candidate_schema['$defs']['DraftDay']['properties']
+        assert 'travel_estimate' in candidate_schema['$defs']['DraftDay']['properties']
+        assert set(candidate_schema['$defs']['DayTravelEstimate']['properties']) == {
+            'arrival_transport', 'departure_transport', 'lodging_cost',
+        }
+        assert set(candidate_schema['$defs']['TransportEstimate']['properties']) == {'mode', 'cost_krw'}
         anchor_schema = candidate_schema['$defs']['AnchorCandidates']
-        assert set(anchor_schema['properties']) == {'airports', 'lodgings'}
-        assert all(field['maxItems'] == 2 for field in anchor_schema['properties'].values())
+        assert set(anchor_schema['properties']) == {'arrival_airports', 'departure_airports', 'lodgings'}
         assert set(candidate_schema['$defs']['AirportCandidate']['properties']) == {
-            'name', 'english_name', 'iata_code',
+            'name', 'display_name', 'iata_code',
         }
         assert set(candidate_schema['$defs']['NamedLodgingCandidate']['properties']) == {
-            'name', 'english_name',
+            'name', 'display_name',
         }
+        for kind in ('Candidate', 'AirportCandidate', 'NamedLodgingCandidate'):
+            assert {'name', 'display_name'} <= set(candidate_schema['$defs'][kind]['required'])
     else:
-        assert 'reasoning_effort' not in body
         assert 'max_completion_tokens' not in body
     assert get_abto().get_headers() == {}
     assert len(clients) == 2 and all(client.is_closed for client in clients)
 
 
 @pytest.mark.asyncio
-async def test_airport_and_lodging_proposals_share_the_existing_candidate_wire_request(offline_wire):
+async def test_anchors_estimated_costs_and_shared_plan_use_the_existing_wire_request(offline_wire, mocker):
     requests = []
     output = output_for('candidates')
-    output['anchor_candidates'] = {
-        'airports': [{'name': '하네다 공항', 'english_name': 'Haneda Airport', 'iata_code': 'HND'}],
-        'lodgings': [{'name': '검증할 숙소', 'english_name': 'Unverified Property'}],
+    output['days'][0]['candidates'][0] = {
+        'name': '東京国立博物館',
+        'display_name': '도쿄 국립박물관', 'category': 'CULTURE',
     }
+    output['days'][0]['anchor_candidates'] = {
+        'arrival_airports': [{'name': '羽田空港',
+                              'display_name': '하네다 공항', 'iata_code': 'HND'}],
+        'lodgings': [{'name': '東京ホテル', 'display_name': '도쿄 호텔'}],
+    }
+    output['days'][0]['travel_estimate'] = {
+        'arrival_transport': {'mode': 'air', 'cost_krw': 259_000}, 'lodging_cost': 97_000,
+    }
+    mocker.patch.object(settings, 'MYREALTRIP_ADULTS', 2)
 
     def respond(request):
         requests.append(request)
@@ -188,18 +230,38 @@ async def test_airport_and_lodging_proposals_share_the_existing_candidate_wire_r
                           'startDate': '2026-10-17', 'totalDays': 3, 'budget': 900000},
     })
     result = await course_drafting._draft_day_candidates(
-        request, [], day_index=0, seed='offline',
-        generate_airports=True, generate_lodgings=True,
-        day_hints=['1일차 동쪽', '2일차 서쪽', '3일차 도심'],
+        request, day_index=0, seed='offline',
+        generate_arrival_airports=True, generate_lodgings=True,
+        estimate_arrival_transport=True, estimate_lodging=True,
+        area_plan=tuple(DayAreaPlan(base_city='도쿄', neighborhood=name) for name in ('우에노', '아사쿠사', '긴자')),
     )
     assert len(requests) == 1
     body = json.loads(requests[0].content)
     prompt = '\n'.join(message['content'] for message in body['messages'])
-    assert '전체 여행의 anchor_candidates도 함께 제안' in prompt
-    assert '3일차 도심' in prompt and '900000' in prompt and '도쿄' in prompt
-    assert '관광·식사 후보 9~10개와 최소 방문 5곳' in prompt
-    assert result.anchor_candidates.airports[0].iata_code == 'HND'
-    assert result.anchor_candidates.lodgings[0].name == '검증할 숙소'
+    assert 'arrival_airports는 항공 이동일 때 첫날 여행지 도착 공항 1~2개' in prompt
+    assert 'departure_airports는 빈 배열' in prompt
+    assert 'lodgings는 이번 일차 저녁 이후에 숙박할 개별 숙소 1~2개' in prompt
+    assert 'days[0].travel_estimate에서 작성할 항목: arrival_transport, lodging_cost.' in prompt
+    assert '편도 이동비는 성인 2명 합계, 숙박비는 객실 1개 1박' in prompt
+    assert '이번 일차 거점 도시 / 방문 동네: 도쿄 / 우에노' in prompt
+    shared_plan = prompt.split('전체 날짜 공통 거점 계획: ', 1)[1].splitlines()[0]
+    assert json.loads(shared_plan) == [
+        {'day': index, 'base_city': '도쿄', 'neighborhood': name}
+        for index, name in enumerate(('우에노', '아사쿠사', '긴자'), start=1)
+    ]
+    assert '900000' in prompt
+    assert '관광·식사 후보와 최소 방문 기준을 그대로 확보' in prompt
+    assert 'display_name' in prompt
+    assert result.days[0].candidates[0].name == '東京国立博物館'
+    assert result.days[0].candidates[0].display_name == '도쿄 국립박물관'
+    anchors = result.days[0].anchor_candidates
+    assert anchors.arrival_airports[0].iata_code == 'HND'
+    assert anchors.arrival_airports[0].display_name == '하네다 공항'
+    assert anchors.lodgings[0].display_name == '도쿄 호텔'
+    costs = result.days[0].travel_estimate
+    assert costs.arrival_transport is not None and costs.arrival_transport.mode == 'air'
+    assert costs.arrival_transport.cost_krw == 259_000
+    assert costs.departure_transport is None and costs.lodging_cost == 97_000
     assert body['max_completion_tokens'] == 5000
     assert all(client.is_closed for client in clients)
 
@@ -246,6 +308,57 @@ async def test_invalid_daily_output_closes_clients(offline_wire):
 
 
 @pytest.mark.asyncio
+async def test_daily_candidate_limit_is_checked_after_receiving_the_model_response(offline_wire):
+    output = output_for('candidates')
+    output['days'][0]['candidates'] = [{'name': f'장소 {index}', 'category': 'SPOT'} for index in range(11)]
+    clients = offline_wire(lambda _: completion(output))
+
+    with pytest.raises(ValidationError) as caught:
+        await invoke('candidates')
+
+    error, = caught.value.errors()
+    assert (error['loc'], error['type']) == (('days', 0, 'candidates'), 'too_long')
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
+async def test_invalid_visits_do_not_discard_valid_siblings_or_turn_into_spots(offline_wire):
+    output = output_for('candidates')
+    output['days'][0]['candidates'].extend([
+        {'name': '구 분류', 'category': 'museum'},
+        {'name': '공항', 'category': 'AIRPORT'},
+        {'name': '숙소', 'category': 'LODGING'},
+        {'name': '분류 누락'},
+        {'name': '   ', 'category': 'CULTURE', 'display_name': '검색명 누락'},
+        {'name': '잘못된 식사', 'category': 'CAFE', 'meal': 'lunch'},
+        {'name': '저녁', 'category': 'FOOD', 'meal': 'dinner'},
+    ])
+    offline_wire(lambda _: completion(output))
+    result = await invoke('candidates')
+    assert [candidate.name for candidate in result.days[0].candidates] == ['국립중앙박물관', '서울숲', '저녁']
+
+
+@pytest.mark.asyncio
+async def test_invalid_optional_costs_do_not_invalidate_daily_candidates(offline_wire):
+    output = output_for('candidates')
+    output['days'][0]['travel_estimate'] = {
+        'arrival_transport': {'mode': 'air', 'cost_krw': 2**53},
+        'departure_transport': {'mode': 'ground', 'cost_krw': 67_000},
+        'lodging_cost': -1,
+    }
+    clients = offline_wire(lambda _: completion(output))
+
+    result = await invoke('candidates')
+
+    day, = result.days
+    assert [candidate.name for candidate in day.candidates] == ['국립중앙박물관', '서울숲']
+    assert day.travel_estimate.arrival_transport.cost_krw is None
+    assert day.travel_estimate.departure_transport.cost_krw == 67_000
+    assert day.travel_estimate.lodging_cost is None
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('key', ['GEMINI_API_KEY', 'ABTO_CALLING_KEY'])
 @pytest.mark.parametrize('operation', ['taste', 'summary', 'candidates'])
 async def test_missing_credentials_create_no_model(operation, key, mocker):
@@ -258,7 +371,8 @@ async def test_missing_credentials_create_no_model(operation, key, mocker):
 
 
 @pytest.mark.asyncio
-async def test_parallel_features_keep_user_context_isolated(offline_wire):
+async def test_parallel_features_share_model_but_keep_user_context_isolated(offline_wire, mocker):
+    mocker.patch.object(settings, 'GEMINI_MODEL_NAME', 'offline-shared-model')
     requests = []
     ready = asyncio.Event()
     async def respond(request):
@@ -271,8 +385,12 @@ async def test_parallel_features_keep_user_context_isolated(offline_wire):
     clients = offline_wire(respond)
     second_id = UUID('660e8400-e29b-41d4-a716-446655440001')
     await asyncio.wait_for(asyncio.gather(invoke('taste'), invoke('candidates', second_id)), timeout=3)
-    assert {(request.headers['x-abto-feature-id'], request.headers['x-abto-device-id']) for request in requests} == {
-        (FEATURES['taste'], str(USER_ID)), (FEATURES['candidates'], str(second_id)),
+    assert {
+        (request.headers['x-abto-feature-id'], request.headers['x-abto-device-id'], json.loads(request.content)['model'])
+        for request in requests
+    } == {
+        (FEATURES['taste'], str(USER_ID), 'offline-shared-model'),
+        (FEATURES['candidates'], str(second_id), 'offline-shared-model'),
     }
     assert len(clients) == 4 and all(client.is_closed for client in clients)
     assert get_abto().get_headers() == {}

@@ -62,7 +62,6 @@ def validate_taste_evidence(statistics: dict[str, Any]) -> None:
 class SummaryContext:
     """Request-scoped allowed facts; never contains raw photos or trace metadata."""
 
-    language: str
     types: list[dict[str, Any]]
     recommendation_interests: list[dict[str, Any]]
 
@@ -76,15 +75,12 @@ class SummaryContext:
         }
 
 
-def prepare_summary_context(
-    profile: TasteProfileSchema, metadata: AnalysisMetadataSchema, language: str,
-) -> SummaryContext:
+def prepare_summary_context(profile: TasteProfileSchema, metadata: AnalysisMetadataSchema) -> SummaryContext:
     """Prefer observed interests and fill missing display axes as unconfirmed.
 
     Args:
         profile: Final guarded profile, whose numeric values must remain unchanged.
         metadata: Internal visit evidence separating observed signals from unobserved placeholders.
-        language: Legacy locale input; summary generation always uses Korean.
     Returns:
         Three display axes with explicit observation flags and observed recommendation
         interests. Unobserved axes are neutral placeholders, never recommendation evidence.
@@ -140,7 +136,7 @@ def prepare_summary_context(
         )}
         for _, _, item in sorted(ranked)
     ]
-    return SummaryContext("ko", selected, recommendation_interests)
+    return SummaryContext(selected, recommendation_interests)
 
 
 def assemble_taste_summary(draft: TasteSummaryDraft, context: SummaryContext) -> TasteSummary:

@@ -133,25 +133,17 @@ scripts:
         const text = {type: "string", minLength: 1, pattern: "\\S"};
         const integer = {type: "integer", minimum: 0};
         const date = {type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$"};
-        const route = object({
-          type: {enum: ["walking", "transit", "driving", "taxi", "unknown", "none"]},
-          distance: {type: ["number", "null"], minimum: 0},
-          minutes: {type: ["integer", "null"], minimum: 0},
-          memo: {type: ["string", "null"], maxLength: 240}
-        });
         const place = object({
-          googlePlaceId: {type: "string", minLength: 1, pattern: "^(?!places/).+"}, placeName: text,
-          category: {enum: ["FOOD", "CAFE", "SPOT", "CULTURE", "NATURE", "ACTIVITY", "NIGHTLIFE"]},
-          latitude: {type: "number", minimum: -90, maximum: 90},
-          longitude: {type: "number", minimum: -180, maximum: 180}
+          placeId: {type: "string", pattern: "^[A-Za-z0-9_-]+$"}, placeName: text,
+          category: {enum: ["FOOD", "CAFE", "SPOT", "CULTURE", "NATURE", "ACTIVITY", "NIGHTLIFE", "LODGING", "AIRPORT"]}
         });
         const stop = object({sequence: {type: "integer", minimum: 1}, stayMinutes: {type: "integer", minimum: 1},
-                             memo: text, reason: text, cost: integer, place, transportToNext: route});
+                             memo: {type: "string"}, reason: {type: "string"}, cost: integer, place});
         const day = object({day: {type: "integer", minimum: 1}, date, stops: {type: "array", minItems: 1, items: stop}});
         const schema = object({course: object({title: text, destinationCountry: text, destinationCity: text,
           startDate: date, totalDays: {type: "integer", minimum: 1}, totalCost: integer,
           tags: {type: "array", items: text}, itinerary: object({days: {type: "array", minItems: 1, items: day}})})});
-        pm.test("Complete follows API-AI-2 (compact fields/category/coordinates)", () => pm.expect(payload).to.have.jsonSchema(schema));
+        pm.test("Complete follows API-AI-2 (place IDs and compact fields)", () => pm.expect(payload).to.have.jsonSchema(schema));
         const course = payload.course;
         if (course && course.itinerary && Array.isArray(course.itinerary.days)) {
           const days = course.itinerary.days;
@@ -173,38 +165,23 @@ scripts:
               pm.expect(day.date).to.equal(date.toISOString().slice(0, 10));
             });
           });
-          pm.test("Each day has at least five stops", () => {
-            days.forEach(day => pm.expect(day.stops.length, "day " + day.day).to.be.at.least(5));
+          const isAnchor = stop => ["AIRPORT", "LODGING"].includes(stop.place.category);
+          pm.test("Each day has at least five visits or discloses a shortened itinerary", () => {
+            const shortened = progress.some(event => event.data.message === "일부 날짜는 조회된 장소만 포함해 방문 수를 줄였습니다.");
+            days.forEach(day => pm.expect(day.stops.filter(stop => !isAnchor(stop)).length, "day " + day.day)
+              .to.be.at.least(shortened ? 3 : 5));
           });
           pm.test("Visit sequence starts at one and has no gaps", () => {
             days.forEach(day => day.stops.forEach((stop, i) => pm.expect(stop.sequence).to.equal(i + 1)));
           });
-          pm.test("No duplicate place IDs, including across days", () => {
-            const ids = stops.map(stop => stop.place.googlePlaceId.replace(/^places\//, ""));
-            pm.expect(new Set(ids).size).to.equal(ids.length);
-          });
-          pm.test("Unknown transfers keep null metrics and memo", () => {
-            stops.filter(stop => stop.transportToNext.type === "unknown").forEach(stop => {
-              pm.expect(stop.transportToNext).to.deep.equal({type: "unknown", distance: null, minutes: null, memo: null});
-            });
-          });
-          pm.test("Only the final stop has none (zero distance/time, null memo)", () => {
-            days.forEach(day => day.stops.forEach((stop, i) => {
-              const route = stop.transportToNext;
-              if (i === day.stops.length - 1) {
-                pm.expect(route).to.deep.equal({type: "none", distance: 0, minutes: 0, memo: null});
-              } else pm.expect(route.type).not.to.equal("none");
-            }));
-          });
-          pm.test("Known transfers have measured distance and time", () => {
-            stops.filter(stop => !["unknown", "none"].includes(stop.transportToNext.type)).forEach(stop => {
-              pm.expect(stop.transportToNext.distance).to.be.a("number").and.at.least(0);
-              pm.expect(stop.transportToNext.minutes).to.be.a("number").and.at.least(0);
-            });
-          });
-          pm.test("Route memos are single paragraphs", () => {
+          pm.test("Only matching airport or lodging IDs can repeat", () => {
+            const seen = new Map();
             stops.forEach(stop => {
-              if (stop.transportToNext.memo !== null) pm.expect(stop.transportToNext.memo).not.to.match(/[\r\n]/);
+              const {placeId, category} = stop.place;
+              if (seen.has(placeId)) {
+                pm.expect(isAnchor(stop) && seen.get(placeId) === category, placeId).to.equal(true);
+              }
+              seen.set(placeId, category);
             });
           });
           pm.test("Total cost covers stop costs (over-budget courses are valid)", () => {

@@ -4,6 +4,7 @@ from fastapi import APIRouter, Header, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.core.config import settings
+from app.core.request_logging import record_request_failure
 from app.schemas.course import CourseRequestSchema
 from app.services.course_service import generate_course_service
 
@@ -22,17 +23,14 @@ async def generate_course_api(
     """
     # 1. 인증 헤더 검증
     if not x_internal_api_key or x_internal_api_key != settings.INTERNAL_API_KEY:
-        logger.warning(f"Unauthorized access attempt to /internal/ai/courses for userId: {request.userId}")
         return JSONResponse(
             status_code=status.HTTP_401_UNAUTHORIZED,
             content={"status": 401, "message": "내부 인증 실패", "data": None},
         )
 
-    logger.info(
-        f"Course generation request received for userId: {request.userId}, "
-        f"Destination: {request.tripCondition.destinationCountry}/{request.tripCondition.destinationCity}, "
-        f"TotalDays: {request.tripCondition.totalDays}"
-    )
+    logger.info("Course generation started", extra={
+        "event": "request_started", "total_days": request.tripCondition.totalDays,
+    })
 
     try:
         # 코스 생성 비동기 처리 및 SSE generator 획득
@@ -42,13 +40,13 @@ async def generate_course_api(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
         )
     except HTTPException as e:
-        logger.warning(f"Course generation HTTP exception for userId: {request.userId} -> Code {e.status_code}: {e.detail}")
+        record_request_failure(e, reason=str(e.detail), status_code=e.status_code)
         return JSONResponse(
             status_code=e.status_code,
             content={"status": e.status_code, "message": e.detail, "data": None},
         )
-    except Exception:  # noqa: BLE001 - preserve a sanitized HTTP boundary
-        logger.error("Unexpected error before course stream start")
+    except Exception as error:  # noqa: BLE001 - preserve a sanitized HTTP boundary
+        record_request_failure(error)
         return JSONResponse(
             status_code=500,
             content={"status": 500, "message": "AI 코스 생성 중 오류가 발생했습니다.", "data": None},

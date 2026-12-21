@@ -1,4 +1,4 @@
-"""Keep optional trip-wide airport and lodging proposals separate from visits.
+"""Keep optional date-specific airport and lodging proposals separate from visits.
 
 These names are unverified model candidates, never supplier or Maps identities.
 Malformed optional proposals are discarded without invalidating daily visits.
@@ -15,25 +15,14 @@ from pydantic import (
     model_validator,
 )
 
-
-class _NamedAnchorCandidate(BaseModel):
-    """A searchable name without prices, coordinates or availability."""
-
-    name: str = Field(min_length=1, max_length=160, strict=True)
-    english_name: str = Field(default="", max_length=160, strict=True)
-
-    @field_validator("name", "english_name", mode="before")
-    @classmethod
-    def strip_names(cls, value: Any) -> Any:
-        """Reject blank primary names after trimming model whitespace."""
-        return value.strip() if isinstance(value, str) else value
+from app.schemas.course_candidates import NamedPlaceCandidate
 
 
-class NamedLodgingCandidate(_NamedAnchorCandidate):
+class NamedLodgingCandidate(NamedPlaceCandidate):
     """A property name to verify independently of room availability or prices."""
 
 
-class AirportCandidate(_NamedAnchorCandidate):
+class AirportCandidate(NamedPlaceCandidate):
     """An airport proposal whose IATA/name agreement still requires verification."""
 
     iata_code: str = Field(pattern=r"^[A-Z]{3}$", strict=True)
@@ -46,14 +35,21 @@ class AirportCandidate(_NamedAnchorCandidate):
 
 
 class AnchorCandidates(BaseModel):
-    """Bound optional proposals to two valid, distinct entries of each type.
+    """Bound one date's optional proposals to two valid entries for each role.
 
     Parsing drops malformed entries and excess alternatives. The existing model
     retry budget is reserved for required daily visits, not optional anchors.
     """
 
-    airports: list[AirportCandidate] = Field(default_factory=list, max_length=2)
-    lodgings: list[NamedLodgingCandidate] = Field(default_factory=list, max_length=2)
+    arrival_airports: list[AirportCandidate] = Field(
+        default_factory=list, max_length=2, description="Destination arrival airport alternatives for the first date",
+    )
+    departure_airports: list[AirportCandidate] = Field(
+        default_factory=list, max_length=2, description="Destination departure airport alternatives for the last date",
+    )
+    lodgings: list[NamedLodgingCandidate] = Field(
+        default_factory=list, max_length=2, description="Accommodation alternatives for the night after this date",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -61,14 +57,14 @@ class AnchorCandidates(BaseModel):
         """Treat missing or malformed optional payloads as an empty proposal."""
         return value if isinstance(value, (dict, cls)) else {}
 
-    @field_validator("airports", "lodgings", mode="before")
+    @field_validator("arrival_airports", "departure_airports", "lodgings", mode="before")
     @classmethod
-    def valid_entries(cls, value: Any, info: ValidationInfo) -> list[_NamedAnchorCandidate]:
+    def valid_entries(cls, value: Any, info: ValidationInfo) -> list[NamedPlaceCandidate]:
         """Keep at most two validated candidates without losing valid siblings."""
         if not isinstance(value, list):
             return []
-        schema = AirportCandidate if info.field_name == "airports" else NamedLodgingCandidate
-        candidates: list[_NamedAnchorCandidate] = []
+        schema = NamedLodgingCandidate if info.field_name == "lodgings" else AirportCandidate
+        candidates: list[NamedPlaceCandidate] = []
         seen: set[str] = set()
         for item in value:
             try:

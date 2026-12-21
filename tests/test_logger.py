@@ -5,13 +5,15 @@ import pytest
 from fastapi import HTTPException, Request
 from httpx import ASGITransport, AsyncClient
 
-from app.core.logger import setup_logging
+from app.core.logger import JsonLogFormatter, setup_logging
 from app.main import app, http_exception_handler, unhandled_exception_handler
 
 
-def test_setup_logging_initialization(mocker):
+def test_setup_logging_initialization(mocker, monkeypatch):
     """setup_logging() 함수가 로거 및 핸들러를 올바르게 초기화하는지 검증"""
     mocker.patch("sys.stdout")
+    monkeypatch.setattr(logging.getLogger(), 'handlers', [])
+    monkeypatch.setattr(logging.getLogger(), 'level', logging.getLogger().level)
     setup_logging()
     
     root_logger = logging.getLogger()
@@ -35,7 +37,14 @@ async def test_logging_middleware_and_healthcheck(caplog):
         assert res_404.status_code == 404
 
     # 404 요청에 대한 미들웨어 로그가 존재하는지 확인
-    assert any("Status 404" in record.message for record in caplog.records)
+    records = [record for record in caplog.records if getattr(record, 'event', None) == 'request_completed']
+    assert len(records) == 1
+    entry = json.loads(JsonLogFormatter().format(records[0]))
+    assert entry['status_code'] == 404
+    assert entry['outcome'] == 'failure'
+    assert entry['failure_reason'] == 'Not Found'
+    assert entry['request_id'] == res_404.headers['x-request-id']
+    assert records[0].levelno == logging.WARNING
 
 
 @pytest.mark.asyncio
@@ -57,11 +66,16 @@ async def test_unhandled_exception_logging(caplog, monkeypatch):
         assert response.json()["message"] == "서버 내부 오류가 발생했습니다."
         assert "Test Fatal Error" not in response.text
 
-    # ERROR 로그에 "Unhandled Exception" 및 스택 트레이스 정보가 있는지 확인
+    # 원래 예외는 로그에만 남고 클라이언트에는 일반 오류 메시지를 반환합니다.
     error_records = [r for r in caplog.records if r.levelname == "ERROR"]
     assert len(error_records) >= 1
-    assert any("Unhandled Exception" in r.message for r in error_records)
-    assert any("Test Fatal Error" in r.message for r in error_records)
+    record, = [r for r in error_records if getattr(r, 'event', None) == 'request_completed']
+    entry = json.loads(JsonLogFormatter().format(record))
+    assert entry['failure_reason'] == 'Test Fatal Error'
+    assert entry['error_type'] == 'RuntimeError'
+    assert entry['status_code'] == 500
+    assert 'Traceback' in entry['exception']
+    assert 'Test Fatal Error' in entry['exception']
 
 
 @pytest.mark.asyncio

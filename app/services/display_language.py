@@ -3,6 +3,19 @@
 import unicodedata
 
 
+def place_display_name(name: str, display_name: str) -> str:
+    """Use the proposed label for placeName, preserving brand and branch spelling.
+
+    Args:
+        name: Search name retained if no usable label was supplied.
+        display_name: User-facing place name proposed for this visit.
+    Returns:
+        A nonempty label when the validated search name is present.
+    """
+    label = " ".join(display_name.split())
+    return label if 0 < len(label) <= 160 else name
+
+
 def is_korean_text(value: str) -> bool:
     """Return whether nonempty alphabetic content uses only Hangul.
 

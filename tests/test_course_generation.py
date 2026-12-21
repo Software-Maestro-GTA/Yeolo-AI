@@ -13,7 +13,6 @@ from app.schemas.course import (
     CourseSchema,
     PlaceSchema,
     StopSchema,
-    TransportToNextSchema,
 )
 
 TEST_API_KEY = "test_internal_secret_key"
@@ -134,8 +133,7 @@ def sample_course_schema():
                 "reason": "다양한 먹거리를 둘러보며 미식 여행을 즐길 수 있는 전통시장입니다.",
                 "cost": 15000,
                 "place": {"placeId": "places/dongmun", "placeName": "제주 동문시장",
-                          "category": "FOOD", "latitude": 33.5126, "longitude": 126.5283},
-                "transportToNext": {"type": "none", "distance": 0, "minutes": 0, "memo": None},
+                          "category": "FOOD"},
             }],
         }]},
     })
@@ -244,12 +242,6 @@ def test_stop_schema_cost_field_validation():
         placeId="places/test1234",
         placeName="테스트 장소",
         category="SPOT",
-        latitude=37.5,
-        longitude=127.0,
-    )
-    transport = TransportToNextSchema(
-        type="walking",
-        minutes=10,
     )
 
     # 1. cost 기본값 검증 (0)
@@ -259,7 +251,6 @@ def test_stop_schema_cost_field_validation():
         memo="테스트 메모",
         reason="테스트 추천 이유",
         place=place,
-        transportToNext=transport,
     )
     assert stop_default.cost == 0
 
@@ -271,7 +262,6 @@ def test_stop_schema_cost_field_validation():
         reason="맛집 추천",
         cost=25000,
         place=place,
-        transportToNext=transport,
     )
     assert stop_custom_cost.cost == 25000
     stop_dict = stop_custom_cost.model_dump()
@@ -286,7 +276,6 @@ def test_stop_schema_cost_field_validation():
             reason="추천",
             cost=-5000,
             place=place,
-            transportToNext=transport,
         )
 
 

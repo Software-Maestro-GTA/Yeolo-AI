@@ -82,7 +82,8 @@ def valid_request_payload():
     return payload
 
 @pytest.mark.asyncio
-async def test_behavior_analysis_success(mocker, mock_env, valid_request_payload):
+async def test_behavior_analysis_success(mocker, mock_env, valid_request_payload, caplog):
+    caplog.set_level('INFO')
     from tests.test_behavior_evidence import full_profile
     from tests.test_taste_summary import mock_summary_model
 
@@ -136,15 +137,17 @@ async def test_behavior_analysis_success(mocker, mock_env, valid_request_payload
         summary_call.assert_awaited_once()
         chain.assert_awaited_once()
         assert profile["seasonalEnvironmentPreference"] == ["summer_resort"]
+        record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
+        assert record.outcome == 'success'
+        assert record.request_id == response.headers['x-request-id']
 
 @pytest.mark.asyncio
-async def test_behavior_analysis_invalid_format(mock_env):
-    # 잘못된 UUID 형식 테스트
-    invalid_payload = {
-        "userId": "invalid-uuid-format",
-        "items": []
-    }
-    
+@pytest.mark.parametrize("invalid_payload", [
+    {"userId": "invalid-uuid-format", "items": []},
+    {"userId": "550e8400-e29b-41d4-a716-446655440000", "items": [{"sourceImageId": "photo"}]},
+], ids=["invalid-user-id", "missing-location-and-time"])
+async def test_behavior_analysis_invalid_format(mock_env: None, invalid_payload: dict) -> None:
+    """The BE must distinguish malformed input from an insufficient valid sample."""
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         headers = {"X-Internal-Api-Key": TEST_API_KEY}
@@ -154,6 +157,11 @@ async def test_behavior_analysis_invalid_format(mock_env):
             headers=headers
         )
         assert response.status_code == 400
+        assert response.json() == {
+            "status": 400,
+            "message": "전처리 메타데이터 형식이 올바르지 않습니다.",
+            "data": None,
+        }
 
 @pytest.mark.asyncio
 async def test_behavior_analysis_unauthorized(valid_request_payload):
@@ -207,7 +215,7 @@ async def test_summary_uses_korean_for_legacy_body_and_header_languages(mocker, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["provider", "schema", "timeout"])
-async def test_summary_failure_never_returns_partial_complete_or_reanalyzes(mocker, mock_env, valid_request_payload, failure):
+async def test_summary_failure_never_returns_partial_complete_or_reanalyzes(mocker, mock_env, valid_request_payload, failure, stdout_logs):
     from tests.test_behavior_evidence import full_profile, sse_events
 
     analysis = mocker.patch("app.services.behavior_service.generate_taste_profile", new_callable=AsyncMock, return_value=full_profile())
@@ -235,6 +243,13 @@ async def test_summary_failure_never_returns_partial_complete_or_reanalyzes(mock
     assert events[-1][1]["status"] == 500
     assert "private summary error" not in response.text
     assert "missing required fields" not in response.text
+    logs = [json.loads(line) for line in stdout_logs.getvalue().splitlines()]
+    entry, = [item for item in logs if item.get("event") == "request_completed"]
+    assert entry["operation"] == "taste_analysis" and entry["stage"] == "generate_summary"
+    assert entry["status_code"] == 200 and entry["error_status"] == 500
+    assert entry["failure_code"] == {"provider": "RuntimeError", "schema": "ValidationError", "timeout": "TimeoutError"}[failure]
+    assert "private summary error" not in stdout_logs.getvalue()
+    assert "missing required fields" not in stdout_logs.getvalue()
     analysis.assert_awaited_once()
     summary.assert_awaited_once()
     if failure == "timeout":
@@ -300,7 +315,7 @@ async def test_analysis_deadline_cancels_inference_and_emits_only_error(mocker, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('error', [RuntimeError('private-provider-detail'),
                                   HTTPException(status_code=500, detail='private-provider-detail')])
-async def test_stream_boundary_hides_unexpected_error_details(mocker, mock_env, valid_request_payload, error):
+async def test_stream_boundary_hides_unexpected_error_details(mocker, mock_env, valid_request_payload, error, caplog):
     from tests.test_behavior_evidence import sse_events
 
     async def broken_stream(_):
@@ -313,6 +328,11 @@ async def test_stream_boundary_hides_unexpected_error_details(mocker, mock_env, 
                                      headers={'X-Internal-Api-Key': TEST_API_KEY})
     assert [kind for kind, _ in sse_events(response)] == ['progress', 'error']
     assert 'private-provider-detail' not in response.text
+    record, = [r for r in caplog.records if getattr(r, 'event', None) == 'request_completed']
+    assert record.outcome == 'failure' and record.status_code == 200
+    assert 'private-provider-detail' not in record.failure_reason
+    assert record.operation == 'taste_analysis'
+    assert record.exc_info[1] is error
 
 
 @pytest.mark.asyncio

@@ -12,8 +12,9 @@ class Settings:
     # Gemini API Key
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
 
-    # 사용할 Gemini 모델명
-    GEMINI_MODEL_NAME: str = os.getenv("GEMINI_MODEL_NAME", "gemini-3.8-flash")
+    # 취향 분석과 코스 생성에 같은 모델과 추론 수준을 사용합니다.
+    GEMINI_MODEL_NAME: str = os.getenv("GEMINI_MODEL_NAME", "").strip() or "gemini-4-hydrogen"
+    GEMINI_THINKING_LEVEL: str = os.getenv("GEMINI_THINKING_LEVEL", "").strip() or "low"
 
     # Server-only Calling credentials; Gemini routing is configured in ABTO.
     ABTO_CALLING_KEY: str = os.getenv("ABTO_CALLING_KEY", "")
@@ -21,25 +22,12 @@ class Settings:
         "ABTO_GATEWAY_BASE_URL", "https://gateway.abto.app/v1"
     )
 
-    # Google Maps API Key (Place New & Routes API)
+    # Google Places Text Search API key
     GOOGLE_MAPS_API_KEY: str = os.getenv("GOOGLE_MAPS_API_KEY", "")
 
     # Server-side quote conditions: one adult, one room, prices in KRW.
-    MYREALTRIP_PARTNER_API_KEY: str = os.getenv("MYREALTRIP_PARTNER_API_KEY", "")
-    MYREALTRIP_ORIGIN_AIRPORT: str = os.getenv("MYREALTRIP_ORIGIN_AIRPORT", "ICN")
-    MYREALTRIP_DOMESTIC_ORIGIN_AIRPORT: str = os.getenv(
-        "MYREALTRIP_DOMESTIC_ORIGIN_AIRPORT", "GMP"
-    )
+    # Existing deployment setting for the local travel cost baseline.
     MYREALTRIP_ADULTS: int = int(os.getenv("MYREALTRIP_ADULTS", "1"))
-    MYREALTRIP_QUOTE_TIMEOUT_SECONDS: float = float(
-        os.getenv("MYREALTRIP_QUOTE_TIMEOUT_SECONDS", "8")
-    )
-    MYREALTRIP_MCP_URL: str = os.getenv(
-        "MYREALTRIP_MCP_URL", "https://mcp-servers.myrealtrip.com/mcp"
-    )
-    MYREALTRIP_PARTNER_BASE_URL: str = os.getenv(
-        "MYREALTRIP_PARTNER_BASE_URL", "https://partner-ext-api.myrealtrip.com"
-    )
 
     # 로깅 레벨 (DEV: DEBUG, PROD: INFO)
     LOG_LEVEL: str = os.getenv("LOG_LEVEL", "INFO")

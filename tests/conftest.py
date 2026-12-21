@@ -1,11 +1,14 @@
 """Keep unit tests independent of provider credentials and external networks."""
 
+import io
+import logging
 import os
 
 import pytest
 
 from app.core.config import settings
 from app.core.llm import get_abto
+from app.core.logger import JsonLogFormatter
 
 
 @pytest.fixture(autouse=True)
@@ -14,12 +17,9 @@ def offline_calling_configuration(mocker):
     mocker.patch.object(settings, 'ABTO_CALLING_KEY', 'ck-abto-offline')
     mocker.patch.object(settings, 'ABTO_GATEWAY_BASE_URL', 'https://gateway.abto.app/v1')
     mocker.patch.object(settings, 'GEMINI_API_KEY', 'offline-gemini-key')
-    mocker.patch.object(settings, 'MYREALTRIP_PARTNER_API_KEY', '')
-    mocker.patch.object(settings, 'MYREALTRIP_ORIGIN_AIRPORT', None)
+    mocker.patch.object(settings, 'GEMINI_MODEL_NAME', 'gemini-4-hydrogen')
+    mocker.patch.object(settings, 'GEMINI_THINKING_LEVEL', 'low')
     mocker.patch.object(settings, 'MYREALTRIP_ADULTS', 1)
-    mocker.patch.object(settings, 'MYREALTRIP_QUOTE_TIMEOUT_SECONDS', 8.)
-    mocker.patch.object(settings, 'MYREALTRIP_MCP_URL', 'https://quotes.example.test/mcp')
-    mocker.patch.object(settings, 'MYREALTRIP_PARTNER_BASE_URL', 'https://partner.example.test')
     get_abto.cache_clear()
     yield
     get_abto.cache_clear()
@@ -47,18 +47,13 @@ def forbid_live_http(mocker):
     )
 
 
-@pytest.fixture(autouse=True)
-def offline_trip_quotes(request, mocker):
-    """Use unknown quotes for graph tests; provider wire tests keep the real client."""
-    if request.module.__name__.endswith(('test_myrealtrip_quotes', 'test_myrealtrip_airports')):
-        return
-    from app.services.myrealtrip_quotes import (
-        MyRealTripQuoteProvider,
-        QuoteItem,
-        TripQuotes,
-    )
-
-    mocker.patch.object(
-        MyRealTripQuoteProvider, 'quote', new_callable=mocker.AsyncMock,
-        return_value=TripQuotes(QuoteItem('unavailable', reason='offline'), QuoteItem('unavailable', reason='offline')),
-    )
+@pytest.fixture
+def stdout_logs(monkeypatch):
+    """Capture actual single-line output, including correlation in child tasks."""
+    buffer = io.StringIO()
+    handler = logging.StreamHandler(buffer)
+    handler.setFormatter(JsonLogFormatter())
+    root = logging.getLogger()
+    monkeypatch.setattr(root, 'handlers', [*root.handlers, handler])
+    monkeypatch.setattr(root, 'level', logging.INFO)
+    return buffer

@@ -39,7 +39,3 @@ class BehaviorAnalysisRequest(BaseModel):
         if len(value) > 35 or not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", value):
             raise ValueError("language must be a BCP 47 language code")
         return "ko"
-
-def language_from_header(value: str) -> str:
-    """Accept a legacy Accept-Language header and always select Korean."""
-    return "ko"

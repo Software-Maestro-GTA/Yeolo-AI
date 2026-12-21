@@ -114,39 +114,22 @@ def export_course_to_markdown(
     md_lines.append("## 일자별 상세 여행 일정 (Itinerary)")
     md_lines.append("")
 
-    transport_map = {
-        "walking": "도보",
-        "transit": "대중교통",
-        "driving": "렌터카/차량",
-        "taxi": "택시",
-        "none": "종료",
-    }
-
     for day_item in course.itinerary.days:
         md_lines.append(f"### Day {day_item.day} ({day_item.date})")
         md_lines.append("")
 
-        md_lines.append("| 순서 | 장소명 | 카테고리 | 체류시간 | 장소 예상 비용 | 다음 장소 이동 |")
-        md_lines.append("| :---: | :--- | :---: | :---: | :---: | :---: |")
+        md_lines.append("| 순서 | 장소명 | 카테고리 | 체류시간 | 장소 예상 비용 |")
+        md_lines.append("| :---: | :--- | :---: | :---: | :---: |")
 
         for stop in day_item.stops:
             place_name = stop.place.placeName if stop.place else "알 수 없음"
             category = stop.place.category if stop.place else "미정"
 
-            t_type = stop.transportToNext.type if stop.transportToNext else "none"
-            t_minutes = stop.transportToNext.minutes if stop.transportToNext else None
-
-            transport_str = transport_map.get(t_type, t_type)
-            if t_minutes and t_minutes > 0:
-                transport_info = f"{transport_str} ({t_minutes}분)"
-            else:
-                transport_info = transport_str
-
             place_cost_val = stop.cost or 0
             place_cost_str = f"{place_cost_val:,}원" if place_cost_val > 0 else "무료"
 
             md_lines.append(
-                f"| {stop.sequence} | **{place_name}** | `{category}` | {stop.stayMinutes}분 | {place_cost_str} | {transport_info} |"
+                f"| {stop.sequence} | **{place_name}** | `{category}` | {stop.stayMinutes}분 | {place_cost_str} |"
             )
 
         md_lines.append("")
@@ -161,8 +144,6 @@ def export_course_to_markdown(
             md_lines.append(f"- **예상 비용**: {stop.cost:,}원" if stop.cost > 0 else "- **예상 비용**: 무료 (0원)")
             md_lines.append(f"- **추천 이유**: {stop.reason}")
             md_lines.append(f"- **메모/주의사항**: {stop.memo}")
-            if stop.transportToNext and stop.transportToNext.memo:
-                md_lines.append(f"- **이동안내**: {stop.transportToNext.memo}")
             md_lines.append("")
 
         md_lines.append("---")

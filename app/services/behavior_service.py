@@ -17,6 +17,7 @@ from app.agent.taste_profile_chains import (
     generate_taste_summary,
 )
 from app.core.config import settings
+from app.core.request_logging import mark_stage
 from app.schemas.behavior import BehaviorAnalysisRequest
 from app.schemas.taste_profile import AnalysisMetadataSchema, TasteProfileSchema
 from app.schemas.taste_summary import (
@@ -120,10 +121,12 @@ async def analyze_behavior_stream(
         },
     }
     try:
+        mark_stage('analyze_profile')
         deadline = asyncio.get_running_loop().time() + settings.TASTE_ANALYSIS_TIMEOUT_SECONDS
         async with asyncio.timeout_at(deadline):
             taste_profile, metadata = await _analyze_profile(statistics, request.userId)
-            context = prepare_summary_context(taste_profile, metadata, request.language)
+            context = prepare_summary_context(taste_profile, metadata)
+        mark_stage("generate_summary")
         # Never suspend a generator inside a timeout scope: it can cancel the SSE consumer.
         yield {
             "event": "progress",
@@ -135,10 +138,8 @@ async def analyze_behavior_stream(
     except InsufficientTasteEvidenceError:
         raise
     except TimeoutError as exc:
-        logger.warning('Taste profile analysis exceeded its deadline', exc_info=True)
         raise HTTPException(status_code=500, detail=ANALYSIS_TIMEOUT_MESSAGE) from exc
     except Exception as exc:
-        logger.exception("Taste profile analysis or summary failed")
         raise HTTPException(
             status_code=500, detail=ANALYSIS_ERROR_MESSAGE,
         ) from exc

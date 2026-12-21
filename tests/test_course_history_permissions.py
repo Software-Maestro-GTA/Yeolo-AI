@@ -1,4 +1,4 @@
-"""Check SQLite readiness without changing history or issuing paid requests."""
+"""Check SQLite readiness and bounded retention against temporary databases."""
 
 import errno
 import os
@@ -9,6 +9,45 @@ from pathlib import Path
 import pytest
 
 from app.services.course_history import CourseHistory
+
+
+@pytest.mark.asyncio
+async def test_default_history_prunes_legacy_surplus_on_first_access_per_destination(tmp_path, mocker):
+    """Keep the latest five courses for a destination, including their planning metadata."""
+    path = tmp_path / 'history.sqlite3'
+    legacy = CourseHistory(path, ttl_seconds=30 * 86400, max_entries=20)
+    clock = mocker.patch('app.services.course_history.time.time')
+    for number in range(7):
+        clock.return_value = 1000 + number
+        assert await legacy.record_if_novel('tokyo', {f'place-{number}'}, metadata={'areas': [f'area-{number}']})
+    assert await legacy.record_if_novel('seoul', {'other'}, metadata={'areas': ['seoul']})
+
+    history = CourseHistory(path)
+    entries = await history.recent_profiles('tokyo')
+    assert [item['areas'] for item in entries] == [[f'area-{n}'] for n in (6, 5, 4, 3, 2)]
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT COUNT(*) FROM courses WHERE user_key = 'tokyo'").fetchone() == (5,)
+        assert db.execute("SELECT COUNT(*) FROM course_plans WHERE user_key = 'tokyo'").fetchone() == (5,)
+
+    # Two writes can share a creation timestamp. The last accepted course wins the tie.
+    assert await history.record_if_novel('tokyo', {'place-0'}, metadata={'areas': ['new-area']})
+    assert await history.recent('tokyo') == [{f'place-{n}'} for n in (0, 6, 5, 4, 3)]
+    assert await history.recent('seoul') == [{'other'}]
+
+
+@pytest.mark.asyncio
+async def test_default_retention_expires_after_fourteen_days_without_renewing_duplicates(tmp_path, mocker):
+    """Allow the same ID set to start a fresh course once its original TTL has elapsed."""
+    clock = mocker.patch('app.services.course_history.time.time', return_value=1000)
+    history = CourseHistory(tmp_path / 'history.sqlite3')
+    assert await history.record_if_novel('user', {'place'}, metadata={'areas': ['original']})
+    clock.return_value += 14 * 86400 - 1
+    assert not await history.record_if_novel('user', {'place'}, metadata={'areas': ['duplicate']})
+    assert (await history.recent_profiles('user'))[0]['areas'] == ['original']
+
+    clock.return_value += 1
+    assert await history.record_if_novel('user', {'place'}, metadata={'areas': ['replacement']})
+    assert (await history.recent_profiles('user'))[0]['areas'] == ['replacement']
 
 
 @pytest.mark.asyncio
@@ -128,4 +167,4 @@ async def test_history_metadata_cannot_override_verified_place_ids(tmp_path):
     with sqlite3.connect(history.path) as db:
         db.execute('INSERT INTO courses VALUES (?, ?, ?, ?)', ('user', 'record', '["verified"]', time.time()))
         db.execute('INSERT INTO course_plans VALUES (?, ?, ?)', ('user', 'record', json.dumps({'place_ids': ['spoofed'], 'attraction_ids': ['verified', 'spoofed'], 'areas': ['  Seoul  '], 'experiences': ['culture', 'invented']})))
-    assert await history.recent_profiles('user') == [{'place_ids': ['verified'], 'attraction_ids': ['verified'], 'areas': ['seoul'], 'experiences': ['culture']}]
+    assert await history.recent_profiles('user') == [{'place_ids': ['verified'], 'attraction_ids': ['verified'], 'areas': ['seoul']}]

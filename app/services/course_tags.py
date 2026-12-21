@@ -20,13 +20,13 @@ def verified_course_tags(days: list[DayItinerarySchema]) -> list[str]:
     """Return up to five category nouns for the most frequent verified groups.
 
     Args:
-        days: Final verified visits. Provider types use the public category mapper.
+        days: Final verified visits. Categories use the public category mapper.
     Returns:
         Korean category tags ordered by frequency, then first appearance.
         Airport and lodging stops are excluded. Visit reason/memo stay unchanged.
     """
     groups = Counter(
-        map_actual_place_category(stop.place.category, getattr(stop.place, 'providerTypes', ()))
+        map_actual_place_category(stop.place.category)
         for day in days for stop in day.stops
     )
     return [_CATEGORY_TAGS[group] for group, _ in groups.most_common() if group in _CATEGORY_TAGS][:5]
