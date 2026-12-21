@@ -67,7 +67,7 @@ async def generate_taste_summary(summary_context: str, *, user_id: UUID) -> Tast
     """Generate UI copy and one city recommendation; scores remain server-owned.
 
     Args:
-        summary_context: Three display axes and all supported recommendation interests as JSON.
+        summary_context: Supported candidates and anonymous venue details as JSON.
         user_id: Same validated identity used by the analysis call.
     Returns:
         Summary draft for reference validation and final assembly.

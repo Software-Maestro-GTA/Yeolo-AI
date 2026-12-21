@@ -13,6 +13,22 @@ VISIT_WINDOW = timedelta(hours=2)
 FOOD_VENUE_TYPES = FIELD_TYPES["foodPreference.cafeDessert"] | {
     "restaurant", "fine_dining_restaurant", "meal_takeaway", "meal_delivery",
 }
+# Only fixed category words can leave the server. The geocoder also uses
+# placeName for residential addresses, so a name alone never establishes a venue.
+VENUE_HINTS = {
+    "cafe": ("로스터리", "브런치", "디저트", "베이커리", "찻집"),
+    "coffee_shop": ("로스터리", "브런치", "디저트"),
+    "bakery": ("베이글", "케이크", "도넛", "크루아상"),
+    "restaurant": ("라멘", "스시", "파스타", "국수", "브런치", "피자"),
+    "museum": ("미술관", "박물관", "과학관", "기념관"),
+    "park": ("수목원", "정원", "호수", "숲", "생태공원"),
+    "store": ("서점", "문구", "소품", "편집숍"),
+    "tourist_attraction": ("전망대", "궁궐", "성곽", "폭포", "등대"),
+}
+VENUE_TYPES = set().union(*FIELD_TYPES.values()) | {
+    "book_store", "clothing_store", "gift_shop", "ramen_restaurant", "sushi_restaurant",
+    "korean_restaurant", "italian_restaurant", "japanese_restaurant", "botanical_garden",
+}
 UNKNOWN_PLACES = {
     "",
     "unknown",
@@ -44,13 +60,18 @@ def _bucket(hour: int) -> str:
 
 
 def build_behavior_statistics(items: list[BehaviorItemSchema]) -> dict[str, Any]:
+    """Return only the statistics used for profile scoring."""
+    return collect_behavior_evidence(items)[0]
+
+
+def collect_behavior_evidence(items: list[BehaviorItemSchema]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Deduplicate photos and count anchored visits with normalized place identity.
 
     Args:
         items: Preprocessed photos. Missing IDs, invalid times and unknown places are excluded.
 
     Returns:
-        JSON-serializable counts, visit distributions and field evidence counts.
+        Profile statistics and separate venue details for the second model call.
         Sufficiency (10 days / 15 places) is an unvalidated sampling heuristic.
     """
     missing_id_count = sum(not item.sourceImageId.strip() for item in items)
@@ -113,10 +134,11 @@ def build_behavior_statistics(items: list[BehaviorItemSchema]) -> dict[str, Any]
             )
         types = {_normalize(value) for value in item.location.placeTypes}
         types.discard("")
-        # Google can tag a café or restaurant as a store. Keep explicit retail
-        # types such as shopping_mall but do not infer shopping from that tag.
-        if not FOOD_VENUE_TYPES.isdisjoint(types):
+        # Cafés and restaurants often carry secondary store or bar tags. Keep
+        # explicit retail and nightclub types, and visits to standalone bars.
+        if not FOOD_VENUE_TYPES.isdisjoint(types) or any(t.endswith("_restaurant") for t in types):
             types.discard("store")
+            types.discard("bar")
         visits[-1]["types"].update(types)
     categories: Counter[str] = Counter()
     category_days: dict[str, set[str]] = defaultdict(set)
@@ -152,7 +174,7 @@ def build_behavior_statistics(items: list[BehaviorItemSchema]) -> dict[str, Any]
     day_count = len({visit["day"] for visit in visits})
     place_count = len({visit["place"] for visit in visits})
     unique_count = len(unique) + missing_id_count
-    return {
+    statistics = {
         "inputPhotoCount": len(items),
         "uniquePhotoCount": unique_count,
         "duplicatePhotoCount": len(items) - unique_count,
@@ -179,3 +201,22 @@ def build_behavior_statistics(items: list[BehaviorItemSchema]) -> dict[str, Any]
         if day_count >= 10 and place_count >= 15
         else "provisional",
     }
+    return statistics, _venue_details(visits)
+
+
+def _venue_details(visits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Summarize repeat visits without serializing identifiers, names, dates or addresses."""
+    grouped = defaultdict(list)
+    for visit in visits:
+        if visit["types"] & VENUE_TYPES:
+            grouped[visit["place"]].append(visit)
+
+    details = []
+    for place, rows in grouped.items():
+        tags = set().union(*(row["types"] for row in rows)) & VENUE_TYPES
+        hints = {term for tag in tags for term in VENUE_HINTS.get(tag, ()) if term in place[-1]}
+        details.append({
+            "types": sorted(tags), "hints": sorted(hints),
+            "visitCount": len(rows), "distinctDayCount": len({row["day"] for row in rows}),
+        })
+    return sorted(details, key=lambda row: -row["visitCount"])[:20]

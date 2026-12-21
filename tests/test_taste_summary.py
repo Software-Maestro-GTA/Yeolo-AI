@@ -22,7 +22,7 @@ def draft_for(serialized_context, **_kwargs):
     return TasteSummaryDraft(
         intro="관측된 관심사를 바탕으로 여행을 제안해요.",
         hashtags=["#여행", "#탐색", "#발견"],
-        types=[{"typeCode": item["typeCode"], "typeName": "나만의 " + item["typeCode"]} for item in context["types"]],
+        types=[{"typeCode": item["typeCode"], "typeName": "나만의 " + item["typeCode"]} for item in context["types"][:3]],
         recommendCity={
             "countryName": "슬로베니아",
             "cityName": "류블랴나",
@@ -48,7 +48,7 @@ def test_supported_types_exclude_defaults_deduplicate_and_preserve_scores():
     payload = json.dumps(context.model_input())
     assert all(key not in payload for key in ("companionType", "spendingTendency", "travelPaceDensity", "warm_region", "sourceImageId", "capturedAt"))
     result = assemble_taste_summary(draft_for(payload), context)
-    assert result.types[0].typeName == "카페·디저트 · 3회"
+    assert result.types[0].typeName == "카페·디저트"  # Never show a raw type code from the model.
     assert (result.types[0].score, result.types[0].lowName, result.types[0].highName) == (100, "가끔", "자주")
     assert result.recommendCity.countryName == "슬로베니아"
     assert result.recommendCity.cityName == "류블랴나"
@@ -79,15 +79,17 @@ def test_summary_schema_requires_exactly_three_types(schema, count):
         schema.model_validate(data)
 
 
-def test_summary_selection_is_stable_and_capped_at_three():
+def test_candidate_pool_is_stable_and_only_displayed_rows_are_capped_at_three():
     items = [photo(f"{kind}-{day}", f"2026-07-{day:02d}T10:00:00+09:00", place=kind, types=[kind])
              for kind in ("cafe", "museum", "beach", "shopping_mall") for day in (1, 2, 3)]
     profile, metadata = adjusted(items)
     context = prepare_summary_context(profile, metadata)
-    assert len(context.types) == 3
+    assert len(context.types) == 4
+    result = assemble_taste_summary(draft_for(json.dumps(context.model_input())), context)
+    assert len(result.types) == 3
     other_profile, other_metadata = adjusted(list(reversed(items)))
     assert context == prepare_summary_context(other_profile, other_metadata)
-    assert [item["typeCode"] for item in context.types] == ["CAFE_DESSERT", "CULTURE", "BEACH"]
+    assert [item["typeCode"] for item in context.types] == ["CAFE_DESSERT", "CULTURE", "BEACH", "SHOPPING"]
     assert "SHOPPING" in {item["typeCode"] for item in context.recommendation_interests}
     assert "cityCandidates" not in context.model_input()
 
@@ -221,7 +223,7 @@ def test_single_visit_uses_real_record_counts_without_recommendation_evidence():
     assert all(not item['isObserved'] and 'sourceScore' not in item for item in context.types)
     draft = draft_for(json.dumps(context.model_input()))
     result = assemble_taste_summary(draft, context)
-    assert [item.typeName for item in result.types] == ['촬영 장소 · 1곳', '촬영 일수 · 1일', '분석한 사진 · 5장']
+    assert [item.typeName for item in result.types] == ['사진에 담은 곳 · 1곳', '여행을 담은 날 · 1일', '여행 사진 · 5장']
     assert all(item.typeCode.startswith('RECORD_') and item.score == 50 for item in result.types)
 
 
@@ -257,7 +259,7 @@ def test_neutral_tag_pool_has_twenty_unique_tags_accepted_by_the_generation_sche
     assert TypeAdapter(list[GeneratedHashtag]).validate_python(list(SAFE_TRAVEL_HASHTAGS)) == list(SAFE_TRAVEL_HASHTAGS)
 
 
-def test_one_interest_and_two_patterns_share_no_invented_preference_scores():
+def test_one_interest_and_fallbacks_share_no_invented_preference_scores():
     items = [
         photo(str(i), f"2026-07-{i+1:02d}T{hour}:00:00+09:00", place=f'private-{i % 4}', types=['cafe'])
         for i, hour in enumerate((10, 11, 13, 14, 15, 16))
@@ -276,14 +278,15 @@ def test_one_interest_and_two_patterns_share_no_invented_preference_scores():
     summary = assemble_taste_summary(draft, context)
     assert profile.model_dump() == before
     by_code = {item.typeCode: item for item in summary.types}
-    assert set(by_code) == {'CAFE_DESSERT', 'PLACE_EXPLORATION', 'ACTIVITY_TIME'}
+    assert set(by_code) == {'CAFE_DESSERT', 'PLACE_EXPLORATION', 'RECORD_DAYS'}
     assert by_code['CAFE_DESSERT'].score == 100
     assert by_code['PLACE_EXPLORATION'].score == 60
-    assert by_code['ACTIVITY_TIME'].score == 67
-    assert by_code['ACTIVITY_TIME'].lowName == '오전'
-    assert by_code['ACTIVITY_TIME'].highName == '오후'
+    assert by_code['RECORD_DAYS'].score == 50
+    assert by_code['RECORD_DAYS'].typeName == '여행을 담은 날 · 6일'
+    assert by_code['PLACE_EXPLORATION'].lowName == '익숙한 곳'
+    assert by_code['PLACE_EXPLORATION'].highName == '새로운 곳'
     assert all('쇼핑' not in item.typeName for item in summary.types)
-    assert all(item['typeCode'] not in {'PLACE_EXPLORATION', 'ACTIVITY_TIME'}
+    assert all(item['typeCode'] not in {'PLACE_EXPLORATION', 'RECORD_DAYS'}
                for item in context.recommendation_interests)
 
 
@@ -298,22 +301,127 @@ def test_address_only_visits_use_recorded_patterns_without_claiming_nightlife():
     assert not context.recommendation_interests
     by_code = {item.typeCode: item for item in result.types}
     assert 'NIGHTLIFE' not in by_code and 'ACTIVITY_TIME' not in by_code
-    assert by_code['DAY_NIGHT'].score == 80
+    assert 'DAY_NIGHT' not in by_code
+    assert {row.typeCode for row in result.types} == {'PLACE_EXPLORATION', 'RECORD_DAYS', 'RECORD_PHOTOS'}
     assert by_code['PLACE_EXPLORATION'].score == 100
     assert len(by_code) == 3 and all('미확인' not in item.typeName for item in result.types)
 
 
-def test_city_distribution_ignores_missing_locations_and_never_exposes_city_names():
+def test_city_distribution_is_not_an_interest_and_never_exposes_city_names():
     items = [photo(str(i), f"2026-07-0{i+1}T11:00:00+09:00", place=f"Street {i}", types=[])
              for i in range(5)]
     items[-1].location.city = 'Busan'
     context = prepare_summary_context(*adjusted(items))
     by_code = {item['typeCode']: item for item in context.types}
-    assert by_code['AREA_DIVERSITY']['score'] == 32
+    assert 'AREA_DIVERSITY' not in by_code
     assert 'busan' not in json.dumps(context.model_input()).lower()
 
     items[-1].location.city = 'Unknown'
     context = prepare_summary_context(*adjusted(items))
     assert {item['typeCode'] for item in context.types} == {
-        'PLACE_EXPLORATION', 'ACTIVITY_TIME', 'RECORD_DAYS',
+        'PLACE_EXPLORATION', 'RECORD_PHOTOS', 'RECORD_DAYS',
     }
+
+
+def test_gemini_can_select_fourth_interest_and_write_personal_labels_with_correct_scores():
+    profile, metadata = repeated_context('cafe', 'museum', 'shopping_mall', 'park')
+    profile.activityPreference.shopping = 4
+    context = prepare_summary_context(profile, metadata)
+    draft = draft_for(json.dumps(context.model_input())).model_dump()
+    draft['types'] = [
+        {'typeCode': 'SHOPPING', 'typeName': '상점마다 보물 찾기'},
+        {'typeCode': 'NATURE', 'typeName': '공원 따라 걷는 여행'},
+        {'typeCode': 'CAFE_DESSERT', 'typeName': '골목마다 커피 한 잔'},
+    ]
+    result = assemble_taste_summary(TasteSummaryDraft.model_validate(draft), context)
+    assert [(t.typeCode, t.typeName, t.score) for t in result.types] == [
+        ('SHOPPING', '상점마다 보물 찾기', 75),
+        ('NATURE', '공원 따라 걷는 여행', 100),
+        ('CAFE_DESSERT', '골목마다 커피 한 잔', 100),
+    ]
+
+
+def test_place_based_interests_come_before_patterns_even_with_one_visit():
+    items = [photo(str(i), f'2026-07-0{i+1}T08:00:00+09:00', place=str(i),
+                   types=[kind]) for i, kind in enumerate(['park'] * 4 + ['museum', 'cafe'])]
+    context = prepare_summary_context(*adjusted(items))
+    assert {item['typeCode'] for item in context.types} == {'CAFE_DESSERT', 'CULTURE', 'NATURE'}
+
+
+@pytest.mark.asyncio
+async def test_only_second_call_gets_anonymous_venue_details(mocker):
+    from app.services.behavior_service import analyze_behavior_stream
+    from tests.test_behavior_evidence import full_profile, request
+
+    items = [photo('secret-id-' + str(i), f'2026-07-0{i+1}T08:00:00+09:00',
+                   place='시크릿 로스터리 본점', types=['cafe', 'store']) for i in range(3)]
+    items += [photo('burst', '2026-07-01T08:01:00+09:00', place='시크릿 로스터리 본점', types=['cafe']),
+              photo('other', place='별빛 커피', types=['coffee_shop']),
+              photo('address', place='개인주소 미술관로 123', types=['street_address'])]
+    mocker.patch('app.core.config.settings.GEMINI_API_KEY', 'offline')
+    first = mocker.patch('app.services.behavior_service.generate_taste_profile', return_value=full_profile())
+    second = mock_summary_model(mocker)
+    events = [e async for e in analyze_behavior_stream(request(items))]
+    assert events[-1]['event'] == 'complete'
+    first.assert_awaited_once()
+    second.assert_awaited_once()
+    assert 'places' not in json.loads(first.call_args.args[0])
+    payload = second.call_args.args[0]
+    places = json.loads(payload)['places']
+    assert len(places) == 2
+    cafe = next(p for p in places if p['types'] == ['cafe'])
+    assert (cafe['visitCount'], cafe['distinctDayCount'], cafe['hints']) == (3, 3, ['로스터리'])
+    assert all(word not in payload for word in ('secret-id', '시크릿', '개인주소', '미술관', '별빛', '2026-', 'Seoul'))
+    assert 'places' not in events[-1]['data']['summary']
+
+
+@pytest.mark.parametrize('extra_landmark', [False, True])
+def test_tourist_attraction_needs_evidence_outside_a_museum(extra_landmark):
+    from app.services.behavior_statistics import collect_behavior_evidence
+
+    items = [photo(str(i), f'2026-07-0{i + 1}T10:00:00+09:00', place='비공개 미술관',
+                   types=['museum', 'tourist_attraction']) for i in range(5)]
+    if extra_landmark:
+        items.append(photo('tower', place='비공개 전망대', types=['tourist_attraction']))
+    _, venues = collect_behavior_evidence(items)
+    context = prepare_summary_context(*adjusted(items), venues)
+    codes = {row['typeCode'] for row in context.recommendation_interests}
+    assert codes == ({'CULTURE', 'SIGHTSEEING'} if extra_landmark else {'CULTURE'})
+
+
+def test_conflicting_and_speculative_titles_fall_back_without_changing_other_rows():
+    _, _, context = three_interest_context()
+    draft = draft_for(json.dumps(context.model_input()))
+    draft.types[0].typeName = '쇼핑을 즐기는 사람'
+    draft.types[1].typeName = '내향적인 소비 성향'
+    draft.types[2].typeName = '골목 상점 탐험가'
+    result = assemble_taste_summary(draft, context)
+    assert [t.typeName for t in result.types] == ['카페·디저트', '문화·예술 관람', '골목 상점 탐험가']
+    assert all(t.score == 100 for t in result.types)
+
+
+def test_one_venue_and_duplicate_titles_never_produce_three_strong_claims():
+    items = [photo(str(i), types=['cafe']) for i in range(5)]
+    context = prepare_summary_context(*adjusted(items))
+    draft = draft_for(json.dumps(context.model_input()))
+    for row in draft.types:
+        row.typeName = '커피 마니아'
+    result = assemble_taste_summary(draft, context)
+    assert [t.typeName for t in result.types] == ['카페·디저트', '사진에 담은 곳 · 1곳', '여행을 담은 날 · 1일']
+
+
+@pytest.mark.parametrize('separate_bar', [True, False])
+def test_bar_tag_on_a_restaurant_cannot_establish_nightlife_on_its_own(separate_bar):
+    from app.services.behavior_statistics import collect_behavior_evidence
+
+    items = [photo(str(i), f'2026-07-0{i+1}T10:00:00+09:00', place='식당',
+                   types=['restaurant', 'bar', 'food']) for i in range(5)]
+    if separate_bar:
+        items.append(photo('pub', place='펍', types=['bar']))
+    _, places = collect_behavior_evidence(items)
+    context = prepare_summary_context(*adjusted(items), places)
+    codes = {item['typeCode'] for item in context.recommendation_interests}
+    assert codes == ({'FOOD', 'NIGHTLIFE'} if separate_bar else {'FOOD'})
+    if separate_bar:
+        nightlife = next(row for row in context.types if row['typeCode'] == 'NIGHTLIFE')
+        assert nightlife['visitCount'] == 1 and nightlife['score'] == 50

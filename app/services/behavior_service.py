@@ -26,7 +26,7 @@ from app.schemas.taste_summary import (
     TasteSummaryDraft,
 )
 from app.services.behavior_evidence import guard_taste_profile
-from app.services.behavior_statistics import build_behavior_statistics
+from app.services.behavior_statistics import collect_behavior_evidence
 from app.services.taste_summary import (
     InsufficientTasteEvidenceError,
     SummaryContext,
@@ -79,7 +79,7 @@ async def _summarize_profile(
     """Turn supported profile facts into display copy without rescoring.
 
     Args:
-        context: Three display rows and the interests supported by actual visits.
+        context: Eligible interests and anonymous evidence for selecting three rows.
         user_id: Validated identity, without the original photo payload.
     Returns:
         Summary with validated references and server-owned numeric values.
@@ -105,7 +105,7 @@ async def analyze_behavior_stream(
         HTTPException: 400 for no valid records; 500 for inference failures.
         InsufficientTasteEvidenceError: Fewer than five usable photos remain.
     """
-    statistics = build_behavior_statistics(request.items)
+    statistics, places = collect_behavior_evidence(request.items)
     if not statistics["validPhotoCount"]:
         raise HTTPException(
             status_code=400, detail="분석 가능한 위치·촬영 시각 메타데이터가 없습니다.",
@@ -125,7 +125,7 @@ async def analyze_behavior_stream(
         deadline = asyncio.get_running_loop().time() + settings.TASTE_ANALYSIS_TIMEOUT_SECONDS
         async with asyncio.timeout_at(deadline):
             taste_profile, metadata = await _analyze_profile(statistics, request.userId)
-            context = prepare_summary_context(taste_profile, metadata)
+            context = prepare_summary_context(taste_profile, metadata, places)
         mark_stage("generate_summary")
         # Never suspend a generator inside a timeout scope: it can cancel the SSE consumer.
         yield {
