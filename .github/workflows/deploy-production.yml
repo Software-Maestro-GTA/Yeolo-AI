@@ -1,9 +1,8 @@
 name: Deploy production
 
 on:
-  pull_request:
+  push:
     branches: [main]
-    types: [closed]
   workflow_dispatch:
     inputs:
       mode:
@@ -16,19 +15,53 @@ on:
 permissions:
   contents: read
 
-# Unmerged and unrelated PRs must never displace a pending production run.
+# The production environment allows only the main branch, not PR merge refs.
 concurrency:
-  group: production-${{ (github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository)) && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  group: production-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  verify:
+  source:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
-       (github.event.pull_request.merged == true &&
-        github.event.pull_request.head.ref == 'dev' &&
-        github.event.pull_request.head.repo.full_name == github.repository))
+       (github.event_name == 'push' && !github.event.deleted && !github.event.forced && !github.event.created))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.origin.outputs.eligible }}
+    steps:
+      - name: Check the PR that introduced this main commit
+        id: origin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "eligible=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # GitHub can deliver the push before the merged PR is indexed.
+          for delay in 0 5 10; do
+            sleep "$delay"
+            prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls")
+            if jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              any(.[];
+                .merged_at != null and .merge_commit_sha == $sha and
+                .base.ref == "main" and .base.repo.full_name == $repo and
+                .head.ref == "dev" and .head.repo.full_name == $repo)
+            ' <<< "$prs" >/dev/null; then
+              echo "eligible=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::notice::No matching dev to main merge. Skipping production deployment."
+
+  verify:
+    needs: source
+    if: needs.source.outputs.eligible == 'true'
     uses: ./.github/workflows/validate.yml
 
   image:

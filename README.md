@@ -44,8 +44,9 @@ SQLite에는 사용자·국가·도시별로 최근 14일 동안 생성한 코�
 
 [Validate](.github/workflows/validate.yml)는 PR을 열거나 업데이트할 때, `dev` 또는 `main`에 푸시할 때 실행됩니다. GitHub Actions에서 수동으로 검증할 수도 있습니다.
 
-[Deploy production](.github/workflows/deploy-production.yml)은 같은 저장소의 `dev` → `main` PR이 머지되면
-병합 결과를 다시 검증하고 Linux amd64 이미지를 GHCR에 올립니다. 서울 Lightsail의 `ai`만 이미지
+[Deploy production](.github/workflows/deploy-production.yml)은 `main` 푸시에서 실행됩니다.
+GitHub API로 해당 커밋이 같은 저장소의 `dev` → `main` PR 머지 결과인지 확인합니다.
+일치할 때만 병합 결과를 다시 검증하고 Linux amd64 이미지를 GHCR에 올립니다. 서울 Lightsail의 `ai`만 이미지
 다이제스트로 교체합니다. dev 푸시, main 직접 푸시, 다른 브랜치의 PR과 미병합 종료는 자동 배포하지 않습니다.
 
 GitHub **Actions → Deploy production → Run workflow**에서 `main`을 선택합니다.
