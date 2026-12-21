@@ -469,8 +469,11 @@ async def test_analysis_then_summary_pipeline_over_real_sdk_wire(offline_wire, m
     assert set(result) == {'tasteProfile', 'summary'}
     assert result['tasteProfile']['companionType'] == 'solo'
     assert result['summary']['types'] == [{
-        'typeCode': code, 'typeName': '나만의 ' + code, 'lowName': '약함', 'highName': '강함', 'score': 50 if sparse else 100,
-    } for code in ('CAFE_DESSERT', 'CULTURE', 'SHOPPING')]
+        'typeCode': code, 'typeName': f'{label} · {visits if sparse else 3}회',
+        'lowName': '가끔', 'highName': '자주', 'score': 50 if sparse else 100,
+    } for code, label, visits in (
+        ('CAFE_DESSERT', '카페·디저트', 2), ('CULTURE', '문화·예술 관람', 2), ('SHOPPING', '쇼핑', 1),
+    )]
     assert result['summary']['recommendCity']['countryName'] == '슬로베니아'
     assert result['summary']['recommendCity']['cityName'] == '류블랴나'
     assert 'cityCode' not in result['summary']['recommendCity']
@@ -580,7 +583,8 @@ async def test_same_day_five_photo_api_and_reported_hashtag_error_complete_over_
     assert len(summary['types']) == 3
     assert sum(item['isObserved'] for item in contexts[0]['types']) == observed_count
     assert all(item['score'] == 50 for item in summary['types'])
-    assert sum(item['typeName'].endswith('미확인') for item in summary['types']) == 3 - observed_count
+    assert all('미확인' not in item['typeName'] for item in summary['types'])
+    assert sum(item['typeCode'].startswith('RECORD_') for item in summary['types']) == 3 - observed_count
     assert len(requests) == 2
     assert all(str(item.url) == 'https://gateway.abto.app/v1/chat/completions' for item in requests)
     assert len(clients) == 4 and all(client.is_closed for client in clients)

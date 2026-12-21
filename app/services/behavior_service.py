@@ -79,7 +79,7 @@ async def _summarize_profile(
     """Turn supported profile facts into display copy without rescoring.
 
     Args:
-        context: Three display axes, with unobserved axes marked unconfirmed, and observed interests.
+        context: Three display rows and the interests supported by actual visits.
         user_id: Validated identity, without the original photo payload.
     Returns:
         Summary with validated references and server-owned numeric values.
