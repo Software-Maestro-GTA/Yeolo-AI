@@ -11,6 +11,7 @@ from app.schemas.taste_summary import (
     TasteSummary,
     TasteSummaryDraft,
 )
+from app.services.behavior_statistics import UNKNOWN_PLACES
 
 MIN_ANALYSIS_PHOTOS = 5
 
@@ -22,28 +23,71 @@ class InsufficientTasteEvidenceError(ValueError):
         super().__init__('분석 가능한 사진을 최소 5장 추가해 주세요.')
 
 
-# A display registry for the existing profile, not the proposed v2 scoring model.
-# Each group contributes at most one slider to avoid restating the same evidence.
+# Never give two rows to a single group of related profile fields.
 TYPE_DEFINITIONS = (
-    ("CAFE_DESSERT", "foodPreference.cafeDessert", "cafes and desserts", "food"),
-    ("CULTURE", "activityPreference.viewing", "museums, galleries and performances", "culture"),
-    ("BEACH", "preferredLocationType.beachResort", "beaches and resorts", "nature"),
-    ("OUTDOOR", "activityPreference.adventure", "outdoor sports venues", "activity"),
-    ("NATURE", "travelPurpose.natureExploration", "natural scenery and parks", "nature"),
-    ("FOOD", "travelPurpose.gourmet", "food venues", "food"),
-    ("SHOPPING", "activityPreference.shopping", "shopping places", "shopping"),
-    ("NIGHTLIFE", "activityPreference.nightlife", "bars and nightlife venues", "nightlife"),
-    ("WELLNESS", "travelPurpose.wellness", "spa and wellness venues", "wellness"),
-    ("EXPERIENCE", "activityPreference.experience", "workshops and activity venues", "activity"),
+    ("CAFE_DESSERT", "foodPreference.cafeDessert", "카페·디저트", "food"),
+    ("CULTURE", "activityPreference.viewing", "문화·예술 관람", "culture"),
+    ("HISTORY", "preferredLocationType.historicalCity", "역사 탐방", "culture"),
+    ("BEACH", "preferredLocationType.beachResort", "해변·휴양", "nature"),
+    ("OUTDOOR", "activityPreference.adventure", "야외 활동", "activity"),
+    ("NATURE", "travelPurpose.natureExploration", "자연 탐방", "nature"),
+    ("FOOD", "travelPurpose.gourmet", "미식 탐방", "food"),
+    ("SHOPPING", "activityPreference.shopping", "쇼핑", "shopping"),
+    ("NIGHTLIFE", "activityPreference.nightlife", "밤문화", "nightlife"),
+    ("WELLNESS", "travelPurpose.wellness", "휴식·웰니스", "wellness"),
+    ("EXPERIENCE", "activityPreference.experience", "체험 활동", "activity"),
 )
 
-UNCONFIRMED_TYPE_NAMES = {
-    "CAFE_DESSERT": "카페 취향 미확인", "CULTURE": "문화 취향 미확인",
-    "BEACH": "해변 취향 미확인", "OUTDOOR": "야외활동 취향 미확인",
-    "NATURE": "자연 취향 미확인", "FOOD": "미식 취향 미확인",
-    "SHOPPING": "쇼핑 취향 미확인", "NIGHTLIFE": "밤문화 취향 미확인",
-    "WELLNESS": "휴식 취향 미확인", "EXPERIENCE": "체험 취향 미확인",
-}
+
+def _visit_patterns(stats: dict[str, Any]) -> list[dict[str, Any]]:
+    """Describe the deduplicated sample only. Never write these ratios to the profile."""
+    count = stats['visitCount']
+    if count < 3:
+        return []
+    days = stats['distinctDayCount']
+    patterns = []
+
+    def add(code: str, name: str, low: str, high: str, ratio: float) -> None:
+        patterns.append({
+            'kind': 'pattern', 'typeCode': code, 'typeName': name,
+            'lowName': low, 'highName': high, 'score': round(100 * ratio),
+            'visitCount': count, 'distinctDayCount': days,
+            'isProvisional': count < 6 or days < 3, 'isObserved': False,
+        })
+
+    add('PLACE_EXPLORATION', '방문 장소의 다양성', '재방문', '새 장소',
+        (stats['distinctPlaceCount'] - 1) / (count - 1))
+    distribution = stats['distributions']
+    cities = distribution['city']
+    if len(cities) > 1 and UNKNOWN_PLACES.isdisjoint(cities):
+        add('AREA_DIVERSITY', '촬영 지역 분포', '집중', '분산',
+            1 - sum((n / count) ** 2 for n in cities.values()))
+    times = distribution['timeBucket']
+    daytime = times.get('morning', 0) + times.get('afternoon', 0)
+    # Do not represent night visits as afternoon or show two overlapping time axes.
+    if daytime == count:
+        add('ACTIVITY_TIME', '주간 촬영 시간', '오전', '오후', times.get('afternoon', 0) / count)
+    else:
+        add('DAY_NIGHT', '촬영 시간대', '낮', '밤', (count - daytime) / count)
+    return sorted(patterns, key=lambda item: -abs(item['score'] - 50))
+
+
+def _record_rows(stats: dict[str, Any]):
+    """Keep three useful rows even when all photos belong to a single visit."""
+    for code, name, number, unit in (
+        ('RECORD_PLACES', '촬영 장소', stats['distinctPlaceCount'], '곳'),
+        ('RECORD_DAYS', '촬영 일수', stats['distinctDayCount'], '일'),
+        ('RECORD_PHOTOS', '분석한 사진', stats['validPhotoCount'], '장'),
+    ):
+        # Three or more visits already have a place diversity row.
+        if code == 'RECORD_PLACES' and stats['visitCount'] >= 3:
+            continue
+        # Existing clients require a numeric value. Record rows have no preference meter.
+        yield {
+            'kind': 'record', 'typeCode': code, 'typeName': f'{name} · {number}{unit}',
+            'lowName': '적음', 'highName': '많음', 'score': 50,
+            'isProvisional': True, 'isObserved': False,
+        }
 
 
 def validate_taste_evidence(statistics: dict[str, Any]) -> None:
@@ -76,14 +120,14 @@ class SummaryContext:
 
 
 def prepare_summary_context(profile: TasteProfileSchema, metadata: AnalysisMetadataSchema) -> SummaryContext:
-    """Prefer observed interests and fill missing display axes as unconfirmed.
+    """Rank distinct interests, then use visit patterns and facts for remaining space.
 
     Args:
         profile: Final guarded profile, whose numeric values must remain unchanged.
-        metadata: Internal visit evidence separating observed signals from unobserved placeholders.
+        metadata: Internal visit evidence and deduplicated photo statistics.
     Returns:
-        Three display axes with explicit observation flags and observed recommendation
-        interests. Unobserved axes are neutral placeholders, never recommendation evidence.
+        Three rows and the supporting interest evidence for the summary call.
+        Only profile-backed interests are eligible for city recommendations.
     Raises:
         InsufficientTasteEvidenceError: Fewer than five usable photos remain.
     """
@@ -102,39 +146,38 @@ def prepare_summary_context(profile: TasteProfileSchema, metadata: AnalysisMetad
         # Repetition governs score confidence, not eligibility for an observed UI axis.
         provisional = evidence.insufficientEvidence or path in metadata.fallbackFields or score < 4
         ranked.append(((-score, -days, -visits, order), group, {
+            "kind": "interest", "typeName": f"{subject} · {visits}회",
+            "lowName": "가끔", "highName": "자주",
+            "matchedPlaceTypes": evidence.evidence.get("matchedPlaceTypes", []),
             "typeCode": code, "subject": subject, "sourceField": path,
             "sourceScore": score, "score": (score - 1) * 25,
             "visitCount": visits, "distinctDayCount": days,
             "confidence": evidence.confidence, "isProvisional": provisional, "isObserved": True,
         }))
-    selected = []
     groups = set()
+    interests = []
     for _, group, item in sorted(ranked):
         if group not in groups:
-            selected.append(item)
+            interests.append(item)
             groups.add(group)
-        if len(selected) == SUMMARY_TYPE_COUNT:
-            break
 
-    # Preserve the three-axis UI without inventing preference evidence or scores.
-    for code, path, subject, group in TYPE_DEFINITIONS:
-        if len(selected) == SUMMARY_TYPE_COUNT:
-            break
-        if group in groups:
-            continue
-        selected.append({
-            "typeCode": code, "subject": subject, "sourceField": path,
-            "sourceScore": 3, "score": 50, "visitCount": 0, "distinctDayCount": 0,
-            "confidence": "low", "isProvisional": True, "isObserved": False,
-        })
-        groups.add(group)
+    patterns = _visit_patterns(metadata.statistics)
+    # Prefer repeated interests. A well-supported pattern can displace a single
+    # observation, but can never suppress an established profile preference.
+    selected = [
+        *(item for item in interests if item["confidence"] == "medium"),
+        *(item for item in patterns if not item["isProvisional"]),
+        *(item for item in interests if item["confidence"] == "low"),
+        *(item for item in patterns if item["isProvisional"]),
+        *_record_rows(metadata.statistics),
+    ][:SUMMARY_TYPE_COUNT]
 
     recommendation_interests = [
         {key: item[key] for key in (
             "typeCode", "subject", "sourceScore", "visitCount",
             "distinctDayCount", "confidence", "isProvisional",
         )}
-        for _, _, item in sorted(ranked)
+        for item in interests
     ]
     return SummaryContext(selected, recommendation_interests)
 
@@ -150,16 +193,14 @@ def assemble_taste_summary(draft: TasteSummaryDraft, context: SummaryContext) ->
     Raises:
         ValueError: The model invents, duplicates or omits an axis.
     """
-    titles = {item.typeCode: item.typeName for item in draft.types}
-    if len(titles) != len(draft.types) or set(titles) != {item["typeCode"] for item in context.types}:
+    codes = {item.typeCode for item in draft.types}
+    if len(codes) != len(draft.types) or codes != {item["typeCode"] for item in context.types}:
         raise ValueError("Summary types must match the supported input types exactly")
-    low, high = "약함", "강함"
     return TasteSummary(
         intro=draft.intro, hashtags=draft.hashtags,
         types=[SummaryType(
-            typeCode=item["typeCode"],
-            typeName=titles[item["typeCode"]] if item["isObserved"] else UNCONFIRMED_TYPE_NAMES[item["typeCode"]],
-            lowName=low, highName=high, score=item["score"],
+            typeCode=item["typeCode"], typeName=item["typeName"],
+            lowName=item["lowName"], highName=item["highName"], score=item["score"],
         ) for item in context.types],
         recommendCity=CityRecommendation(
             countryName=draft.recommendCity.countryName, cityName=draft.recommendCity.cityName,

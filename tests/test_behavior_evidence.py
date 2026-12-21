@@ -97,6 +97,39 @@ def test_repeated_visits_allow_high_score_but_single_day_does_not():
     assert profile.foodPreference.cafeDessert == 3
 
 
+def test_google_cafe_with_store_tag_does_not_prove_shopping() -> None:
+    # Google landmarks can tag a single café as both a food venue and a store.
+    items = [
+        photo(str(day), f'2026-07-0{day}T11:00:00+09:00', place='스타벅스 시부야 츠타야점',
+              types=['cafe', 'establishment', 'food', 'point_of_interest', 'store'])
+        for day in (1, 2, 3)
+    ]
+    items.extend([
+        photo('address', place='서울특별시 미술관로 1', types=['street_address']),
+        photo('tourist', place='경복궁', types=['tourist_attraction', 'point_of_interest']),
+    ])
+    profile, metadata = adjusted(items)
+    assert metadata.statistics['visitCount'] == 5
+    assert profile.foodPreference.cafeDessert == 5
+    assert profile.activityPreference.shopping == profile.travelPurpose.shopping == 3
+    assert 'activityPreference.shopping' not in metadata.statistics['fieldVisitCounts']
+    assert 'preferredLocationType.historicalCity' not in metadata.statistics['fieldVisitCounts']
+    assert 'activityPreference.viewing' not in metadata.statistics['fieldVisitCounts']
+    assert '스타벅스' not in json.dumps(metadata.statistics, ensure_ascii=False)
+
+
+def test_retail_venues_keep_shopping_evidence_alongside_food_visits() -> None:
+    stats = statistics([
+        photo('cafe', place='Cafe', types=['coffee_shop', 'store']),
+        photo('restaurant', place='Restaurant', types=['restaurant', 'food', 'store']),
+        photo('shop', place='Shop', types=['store']),
+        photo('mall', place='Mall', types=['shopping_mall', 'store', 'cafe']),
+    ])
+    assert stats['fieldVisitCounts']['activityPreference.shopping'] == 2
+    assert stats['fieldVisitCounts']['foodPreference.cafeDessert'] == 2
+    assert stats['fieldMatchedPlaceTypes']['travelPurpose.shopping'] == ['shopping_mall', 'store']
+
+
 @pytest.mark.parametrize('score', [1, 2])
 def test_supported_visits_do_not_establish_dislike(score):
     profile = full_profile()

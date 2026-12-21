@@ -123,7 +123,16 @@ jobs:
           role-session-name: yeolo-ai-${{ github.run_id }}
           role-duration-seconds: 900
       - name: Submit a restricted SSM command and wait for completion
-        run: python3 scripts/release.py ai
+        shell: bash
+        run: |
+          if [[ "$MODE" != check && "$APP_LANGSMITH_TRACING" == true && -z "$APP_LANGSMITH_API_KEY" ]]; then
+            echo "::warning::LANGSMITH_API_KEY is missing. Deploying AI with tracing disabled."
+            export APP_LANGSMITH_TRACING=false
+          fi
+          if [[ "$APP_LANGSMITH_TRACING" != true || "$MODE" == check ]]; then
+            unset APP_LANGSMITH_API_KEY
+          fi
+          python3 scripts/release.py ai
         env:
           MODE: ${{ inputs.mode || 'auto' }}
           DIGEST: ${{ needs.image.outputs.digest }}
@@ -134,13 +143,18 @@ jobs:
           APP_ABTO_CALLING_KEY: ${{ secrets.ABTO_CALLING_KEY }}
           APP_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           APP_GOOGLE_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+          APP_LANGSMITH_API_KEY: ${{ secrets.LANGSMITH_API_KEY }}
           APP_ABTO_GATEWAY_BASE_URL: ${{ vars.ABTO_GATEWAY_BASE_URL }}
           APP_COURSE_MAPS_CONCURRENCY: ${{ vars.COURSE_MAPS_CONCURRENCY }}
           APP_COURSE_TIMEOUT_SECONDS: ${{ vars.COURSE_TIMEOUT_SECONDS }}
           APP_GEMINI_MODEL_NAME: ${{ vars.GEMINI_MODEL_NAME }}
           APP_GEMINI_THINKING_LEVEL: ${{ vars.GEMINI_THINKING_LEVEL }}
-          APP_LANGCHAIN_TRACING_V2: ${{ vars.LANGCHAIN_TRACING_V2 }}
-          APP_LANGSMITH_TRACING: ${{ vars.LANGSMITH_TRACING }}
+          APP_LANGSMITH_TRACING: ${{ vars.LANGSMITH_TRACING || 'false' }}
+          APP_LANGSMITH_PROJECT: ${{ vars.LANGSMITH_PROJECT }}
+          APP_LANGSMITH_ENDPOINT: ${{ vars.LANGSMITH_ENDPOINT }}
+          APP_LANGSMITH_HIDE_INPUTS: ${{ vars.LANGSMITH_HIDE_INPUTS || 'true' }}
+          APP_LANGSMITH_HIDE_OUTPUTS: ${{ vars.LANGSMITH_HIDE_OUTPUTS || 'true' }}
+          APP_LANGSMITH_HIDE_METADATA: ${{ vars.LANGSMITH_HIDE_METADATA || 'true' }}
           APP_LOG_LEVEL: ${{ vars.LOG_LEVEL }}
           APP_MYREALTRIP_ADULTS: ${{ vars.MYREALTRIP_ADULTS }}
           APP_TASTE_ANALYSIS_TIMEOUT_SECONDS: ${{ vars.TASTE_ANALYSIS_TIMEOUT_SECONDS }}

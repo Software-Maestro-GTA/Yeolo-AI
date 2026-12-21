@@ -234,9 +234,14 @@ async def test_photo_count_is_the_only_sampling_gate(mocker, endpoint, items, ob
     assert len(types) == 3 and len({item['typeCode'] for item in types}) == 3
     by_code = {item['typeCode']: item for item in types}
     for axis in context['types']:
-        if not axis['isObserved']:
-            assert axis['visitCount'] == 0
-            assert by_code[axis['typeCode']]['score'] == 50
-            assert by_code[axis['typeCode']]['typeName'].endswith('미확인')
+        row = by_code[axis['typeCode']]
+        assert row['score'] == axis['score']
+        assert '미확인' not in row['typeName']
+        if axis['kind'] == 'record':
+            assert row['score'] == 50 and row['typeCode'].startswith('RECORD_')
+        elif axis['kind'] == 'pattern':
+            assert axis['visitCount'] >= 3 and 'sourceScore' not in axis
+        else:
+            assert row['score'] == (axis['sourceScore'] - 1) * 25
     analysis.assert_awaited_once()
     summary.assert_awaited_once()
