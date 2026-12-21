@@ -15,6 +15,7 @@ from langsmith.run_helpers import get_current_run_tree
 from app.agent.taste_profile_chains import (
     generate_taste_profile,
     generate_taste_summary,
+    regenerate_city,
 )
 from app.core.config import settings
 from app.core.request_logging import mark_stage
@@ -22,11 +23,13 @@ from app.schemas.behavior import BehaviorAnalysisRequest
 from app.schemas.taste_profile import AnalysisMetadataSchema, TasteProfileSchema
 from app.schemas.taste_summary import (
     BehaviorAnalysisResponse,
+    CityRecommendation,
     TasteSummary,
     TasteSummaryDraft,
 )
 from app.services.behavior_evidence import guard_taste_profile
 from app.services.behavior_statistics import collect_behavior_evidence
+from app.services.destinations import fallback_city, resolve_city, retry_options
 from app.services.taste_summary import (
     InsufficientTasteEvidenceError,
     SummaryContext,
@@ -74,13 +77,14 @@ async def _analyze_profile(
 
 @traceable(name="taste_profile_summary", run_type="chain")
 async def _summarize_profile(
-    context: SummaryContext, user_id: UUID,
+    context: SummaryContext, user_id: UUID, *, deadline: float | None = None,
 ) -> TasteSummary:
     """Turn supported profile facts into display copy without rescoring.
 
     Args:
         context: Eligible interests and anonymous evidence for selecting three rows.
         user_id: Validated identity, without the original photo payload.
+        deadline: Monotonic deadline shared by all analysis stages.
     Returns:
         Summary with validated references and server-owned numeric values.
     Raises:
@@ -89,13 +93,39 @@ async def _summarize_profile(
     output = await generate_taste_summary(
         json.dumps(context.model_input(), ensure_ascii=False, sort_keys=True), user_id=user_id,
     )
-    return assemble_taste_summary(TasteSummaryDraft.model_validate(output), context)
+    summary = assemble_taste_summary(TasteSummaryDraft.model_validate(output), context)
+    city = resolve_city(summary.recommendCity)
+    if city is None:
+        city = await _replace_city(context, user_id, deadline)
+    return summary.model_copy(update={"recommendCity": city})
+
+
+async def _replace_city(context: SummaryContext, user_id: UUID, deadline: float | None) -> CityRecommendation:
+    """Keep the first summary and reserve time for the completion event."""
+    options = retry_options()
+    budget = 8.0
+    if deadline is not None:
+        budget = min(budget, deadline - asyncio.get_running_loop().time() - 1.0)
+    if budget > 0:
+        request = {
+            "recommendationInterests": context.recommendation_interests,
+            "retryDestinations": [choice.model_dump(exclude={"reason"}) for choice in options.values()],
+        }
+        try:
+            async with asyncio.timeout(budget):
+                revised = await regenerate_city(json.dumps(request, ensure_ascii=False), user_id=user_id)
+            city = resolve_city(CityRecommendation.model_validate(revised))
+            if city and (city.countryName, city.cityName) in options:
+                return city
+        except Exception:  # noqa: BLE001 -- optional correction must preserve a valid summary
+            logger.warning("City correction unavailable, using a registered destination")
+    return fallback_city([item["typeCode"] for item in context.recommendation_interests])
 
 
 async def analyze_behavior_stream(
     request: BehaviorAnalysisRequest,
 ) -> AsyncGenerator[dict[str, Any]]:
-    """Generate analysis/summary progress and one complete event using two calls.
+    """Generate analysis/summary progress and one complete event with optional city correction.
 
     Args:
         request: User metadata for visit-based taste analysis.
@@ -133,7 +163,7 @@ async def analyze_behavior_stream(
             "data": {"step": "GENERATING_SUMMARY", "message": "사용자 취향 정보를 요약합니다."},
         }
         async with asyncio.timeout_at(deadline):
-            summary = await _summarize_profile(context, request.userId)
+            summary = await _summarize_profile(context, request.userId, deadline=deadline)
             result = BehaviorAnalysisResponse(tasteProfile=taste_profile, summary=summary)
     except InsufficientTasteEvidenceError:
         raise
