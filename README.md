@@ -60,6 +60,16 @@ GHCR 패키지 생성과 해당 저장소의 Actions 읽기·쓰기가 허용돼
 설정은 SSM SecureString으로 전달합니다. 개인 토큰이나 AWS 장기 액세스 키를 등록할 필요가 없습니다.
 실행 실패 시 Actions에 표시된 명령 ID로 서울 리전의 Systems Manager → Run Command에서 확인합니다.
 
+### 운영 LangSmith 추적
+
+GitHub `production`의 Environment secrets에 `LANGSMITH_API_KEY`를 등록합니다.
+Environment variables에는 `LANGSMITH_TRACING=true`, `LANGSMITH_PROJECT=yeolo-ai-prod`,
+`LANGSMITH_ENDPOINT=https://api.smith.langchain.com`을 설정합니다. 미국 외 리전은 해당 워크스페이스의
+API 주소를 사용합니다. 기존 `LANGCHAIN_TRACING_V2`는 SDK에서 우선 적용되므로 운영 설정에서 제외합니다.
+
+운영 입력·출력·메타데이터를 숨기도록 `LANGSMITH_HIDE_INPUTS`, `LANGSMITH_HIDE_OUTPUTS`,
+`LANGSMITH_HIDE_METADATA`의 기본값은 모두 `true`입니다. 추적이 꺼져 있으면 키를 컨테이너에 전달하지 않습니다.
+키가 없으면 경고를 남기고 추적을 끈 채 배포합니다. 머지 후 키를 추가했다면 위의 `deploy` 모드로 다시 배포하세요.
 
 ## CloudWatch 요청 로그
 
