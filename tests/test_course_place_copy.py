@@ -310,7 +310,7 @@ async def test_real_sdk_writes_then_independently_reviews_roles_and_preference_e
     bodies = [json.loads(call.content) for call in calls]
     assert [body["response_format"]["json_schema"]["name"] for body in bodies] == ["PlaceCopyBatch", "CopyReview"]
     for body in bodies:
-        assert body["model"] == settings.COURSE_GEMINI_MODEL_NAME
+        assert body["model"] == settings.GEMINI_MODEL_NAME
         assert body["response_format"]["json_schema"]["strict"] is False
         assert "temperature" not in body and body["reasoning_effort"] == "low"
         assert body["max_completion_tokens"] == 16000

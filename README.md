@@ -14,6 +14,8 @@ uv sync --locked
 ```
 
 [$.env]($.env)을 참고해 `.env`를 설정한 뒤 서버를 실행합니다.
+취향 분석과 코스 생성의 모든 Gemini 요청은 `GEMINI_MODEL_NAME`과 `GEMINI_THINKING_LEVEL`을 공유합니다.
+기본값은 각각 `gemini-4-hydrogen`과 `low`이며, 변경한 설정은 서버를 재시작하면 적용됩니다.
 
 ```bash
 uv run python -m app.main

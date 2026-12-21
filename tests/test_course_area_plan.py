@@ -103,7 +103,7 @@ async def test_every_destination_uses_one_bounded_structured_request_or_falls_ba
     assert request.headers['x-abto-device-id'] == str(planning_request.userId)
     assert request.extensions['timeout']['read'] == 10.0
     body = json.loads(request.content)
-    assert body['model'] == settings.COURSE_GEMINI_MODEL_NAME
+    assert body['model'] == settings.GEMINI_MODEL_NAME
     assert body['max_completion_tokens'] == 800
     assert body['reasoning_effort'] == 'low'
     schema = body['response_format']['json_schema']['schema']

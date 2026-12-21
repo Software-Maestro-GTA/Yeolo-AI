@@ -90,14 +90,12 @@ def offline_wire(mocker):
     return install
 
 
-def test_default_gemini_models_and_thinking_level(monkeypatch, mocker):
+def test_default_gemini_model_and_thinking_level(monkeypatch, mocker):
     mocker.patch('dotenv.load_dotenv')
     monkeypatch.delenv('GEMINI_MODEL_NAME', raising=False)
-    monkeypatch.delenv('COURSE_GEMINI_MODEL_NAME', raising=False)
     monkeypatch.delenv('GEMINI_THINKING_LEVEL', raising=False)
     defaults = runpy.run_path('app/core/config.py')['settings']
     assert defaults.GEMINI_MODEL_NAME == 'gemini-4-hydrogen'
-    assert defaults.COURSE_GEMINI_MODEL_NAME == 'gemini-3.8-flash'
     assert defaults.GEMINI_THINKING_LEVEL == 'low'
 
 
@@ -122,8 +120,7 @@ async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(o
     assert request.headers['x-abto-feature-id'] == FEATURES[operation]
     assert request.extensions['timeout']['read'] == 60.
     body = json.loads(request.content)
-    expected_model = settings.COURSE_GEMINI_MODEL_NAME if operation == 'candidates' else settings.GEMINI_MODEL_NAME
-    assert body['model'] == expected_model
+    assert body['model'] == settings.GEMINI_MODEL_NAME
     assert body['reasoning_effort'] == 'low'
     assert body['stream'] is False
     assert body['response_format']['type'] == 'json_schema'
@@ -374,8 +371,8 @@ async def test_missing_credentials_create_no_model(operation, key, mocker):
 
 
 @pytest.mark.asyncio
-async def test_parallel_features_keep_user_context_and_models_isolated(offline_wire, mocker):
-    mocker.patch.object(settings, 'COURSE_GEMINI_MODEL_NAME', 'offline-course-override')
+async def test_parallel_features_share_model_but_keep_user_context_isolated(offline_wire, mocker):
+    mocker.patch.object(settings, 'GEMINI_MODEL_NAME', 'offline-shared-model')
     requests = []
     ready = asyncio.Event()
     async def respond(request):
@@ -392,8 +389,8 @@ async def test_parallel_features_keep_user_context_and_models_isolated(offline_w
         (request.headers['x-abto-feature-id'], request.headers['x-abto-device-id'], json.loads(request.content)['model'])
         for request in requests
     } == {
-        (FEATURES['taste'], str(USER_ID), settings.GEMINI_MODEL_NAME),
-        (FEATURES['candidates'], str(second_id), 'offline-course-override'),
+        (FEATURES['taste'], str(USER_ID), 'offline-shared-model'),
+        (FEATURES['candidates'], str(second_id), 'offline-shared-model'),
     }
     assert len(clients) == 4 and all(client.is_closed for client in clients)
     assert get_abto().get_headers() == {}

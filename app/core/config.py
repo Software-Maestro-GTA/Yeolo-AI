@@ -12,9 +12,8 @@ class Settings:
     # Gemini API Key
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
 
-    # 취향 분석과 코스 생성은 모델을 따로 선택하고 추론 수준은 공유합니다.
+    # 취향 분석과 코스 생성에 같은 모델과 추론 수준을 사용합니다.
     GEMINI_MODEL_NAME: str = os.getenv("GEMINI_MODEL_NAME", "").strip() or "gemini-4-hydrogen"
-    COURSE_GEMINI_MODEL_NAME: str = os.getenv("COURSE_GEMINI_MODEL_NAME", "").strip() or "gemini-3.8-flash"
     GEMINI_THINKING_LEVEL: str = os.getenv("GEMINI_THINKING_LEVEL", "").strip() or "low"
 
     # Server-only Calling credentials; Gemini routing is configured in ABTO.

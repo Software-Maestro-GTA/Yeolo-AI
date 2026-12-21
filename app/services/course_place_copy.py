@@ -284,7 +284,7 @@ async def write_place_copy(
             sync_options = abto.openai_options()
             async_options = abto.async_openai_options()
             model = ChatOpenAI(
-                model=settings.COURSE_GEMINI_MODEL_NAME, use_responses_api=False,
+                model=settings.GEMINI_MODEL_NAME, use_responses_api=False,
                 temperature=None, reasoning_effort=settings.GEMINI_THINKING_LEVEL, max_retries=0,
                 # The shared timer covers every call and retry; SDK timeouts
                 # must not impose another per-call cutoff or reset this budget.
