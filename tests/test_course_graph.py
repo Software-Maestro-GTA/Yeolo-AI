@@ -980,8 +980,9 @@ async def test_missing_named_meal_recovery_is_bounded_without_inventing_a_venue(
     draft.days[0].candidates = [candidate for candidate in draft.days[0].candidates if candidate.meal != 'dinner']
     with pytest.raises(ValueError):
         await build_course_graph(provider, history).ainvoke({'request': request_data, 'attempt': 0})
-    assert llm.await_count == 2
-    feedback = llm.await_args.kwargs['day_feedback'][0]
+    assert llm.await_count == 3
+    first, feedback = [call.kwargs['day_feedback'][0] for call in llm.await_args_list[1:]]
+    assert '후보 3곳' in first and '후보 4곳' in feedback
     assert '저녁 식당 1곳 부족' in feedback and '점심 식당' not in feedback
 
 
@@ -1010,7 +1011,7 @@ async def test_failed_meal_lookup_uses_same_day_spare_before_refill(request_data
 
 
 @pytest.mark.asyncio
-async def test_one_meal_refill_bundles_both_roles_even_on_network_error(request_data, graph_dependencies, mocker):
+async def test_meal_refills_bundle_both_roles_without_hidden_network_retries(request_data, graph_dependencies, mocker):
     from app.agent import course_drafting
     from app.agent.course_graph import build_course_graph
     from app.agent.course_state import CourseGenerationError
@@ -1022,7 +1023,7 @@ async def test_one_meal_refill_bundles_both_roles_even_on_network_error(request_
                          side_effect=[draft, TimeoutError(), TimeoutError(), TimeoutError(), TimeoutError()])
     with pytest.raises(CourseGenerationError):
         await build_course_graph(provider, history).ainvoke({'request': request_data})
-    assert daily.await_count == 2
+    assert daily.await_count == 3
     feedback = daily.await_args.kwargs['feedback']
     assert '점심 식당 1곳 부족' in feedback and '저녁 식당 1곳 부족' in feedback
     assert '명소 1곳 부족' not in feedback

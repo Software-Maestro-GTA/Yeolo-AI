@@ -41,7 +41,9 @@ class JsonLogFormatter(logging.Formatter):
         for field in ('event', 'request_id', 'method', 'path', 'status_code', 'duration_ms',
                       'outcome', 'failure_reason', 'error_type', 'operation', 'stage', 'error_status',
                       'failure_code', 'provider_status', 'draft_round', 'missing_slots', 'total_days',
-                      'day', 'attempt', 'lookup_failures', 'maps_requests', 'maps_errors'):
+                      'day', 'attempt', 'lookup_failures', 'maps_requests', 'maps_errors',
+                      'meal', 'candidate_count', 'accepted_count', 'fallback_count', 'rejected_count',
+                      'rejection_reasons', 'match_counts', 'missing_labels', 'selected_match', 'next_action', 'meal_rejections'):
             if field in record.__dict__:
                 value = record.__dict__[field]
                 if value is not None or field in ('failure_reason', 'error_type'):

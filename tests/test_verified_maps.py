@@ -11,6 +11,7 @@ from app.agent.tools.verified_maps import (
     Destination,
     MapsProviderError,
     VerifiedMapsProvider,
+    VerifiedPlace,
 )
 from app.schemas.course_anchors import AirportCandidate, NamedLodgingCandidate
 
@@ -87,7 +88,7 @@ async def test_unmatched_name_never_searches_the_display_label(destination):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('category', 'meal'), [
     ('hospital', 'none'), ('train_station', 'none'), ('locality', 'none'), ('museum', 'none'),
-    ('AIRPORT', 'none'), ('LODGING', 'none'), ('CAFE', 'lunch'), ('CAFE', 'dinner'),
+    ('AIRPORT', 'none'), ('LODGING', 'none'), ('CULTURE', 'lunch'), ('NATURE', 'dinner'),
     ('SPOT', 'breakfast'), ('FOOD', 'snack'),
 ])
 async def test_unsupported_proposed_type_never_consumes_a_search(destination, category, meal):
@@ -146,22 +147,97 @@ async def test_concurrent_meals_share_search_name_but_verify_each_display_name(d
     assert (counts['wrapper_calls'], counts['requests'], counts['cache_hits']) == (4, 3, 1)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('second_ids', [(), ('other',), ('other', 'first')])
-async def test_meals_require_both_names_to_agree_on_first_id(destination, second_ids):
+async def search_dinner(
+    destination: Destination, local: tuple[str, ...], display: tuple[str, ...],
+) -> VerifiedPlace:
     async def respond(request: httpx.Request) -> httpx.Response:
         query = search_body(request)['textQuery']
         if query == 'Teuchi Soba Kikyouya, 도쿄, 일본':
-            return search_response('first')
+            return search_response(*local)
         assert query == '기쿄야 소바, 도쿄, 일본'
-        return search_response(*second_ids)
+        return search_response(*display)
 
     candidate = Candidate(name='Teuchi Soba Kikyouya', display_name='기쿄야 소바', category='FOOD', meal='dinner')
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         provider = VerifiedMapsProvider(client=client, api_key='offline')
+        venue = await provider.search(candidate, destination)
+    assert provider.metrics.snapshot()['skus']['text_search_ids']['requests'] == 2
+    return venue
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('local', 'display', 'match', 'rank'), [
+    (('first', 'other'), ('first', 'second'), 'exact', 0),
+    (('first', 'other'), ('second', 'other', 'first'), 'overlap', 1),
+    (('other', 'first'), ('first',), 'overlap', 1),
+    (('first',), (), 'local_only', 2),
+    ((), ('first',), 'display_only', 3),
+])
+async def test_meal_match_rank_uses_the_two_existing_searches(destination, local, display, match, rank):
+    venue = await search_dinner(destination, local, display)
+    assert (venue.place.placeId, venue.place.placeName) == ('first', '기쿄야 소바')
+    assert (venue.match_kind, venue.match_rank) == (match, rank)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('local', 'display', 'reason'), [
+    ((), (), 'both_names_not_found'),
+    (('first',), ('other',), 'place_id_mismatch'),
+    (('first', 'other'), ('other', 'first'), 'ambiguous_match'),
+    (('first',), ('other', 'second', 'third', 'first'), 'ambiguous_match'),
+    (('first', 'common'), ('other', 'common'), 'ambiguous_match'),
+])
+async def test_meals_reject_conflicting_or_weak_matches(destination, local, display, reason):
+    with pytest.raises(MapsProviderError) as failure:
+        await search_dinner(destination, local, display)
+    assert failure.value.kind == 'not_found'
+    assert failure.value.reason == reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('meal', ['lunch', 'dinner'])
+async def test_meal_cafe_always_filters_by_cafe_and_can_use_overlap(destination, meal):
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = search_body(request)
+        assert body['includedType'] == 'cafe' and body['strictTypeFiltering'] is True
+        return search_response('other', 'brunch') if body['textQuery'].startswith('Sunrise,') else search_response('brunch')
+
+    candidate = Candidate(
+        name='Sunrise', display_name='선라이즈', category='CAFE', meal=meal, meal_menu='토마토 파스타',
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        provider = VerifiedMapsProvider(client=client, api_key='offline')
+        venue = await provider.search(candidate, destination)
+    assert (venue.place.placeId, venue.place.category, venue.match_kind) == ('brunch', 'CAFE', 'overlap')
+
+
+@pytest.mark.asyncio
+async def test_optional_cafe_does_not_inherit_one_sided_meal_fallback(destination):
+    def respond(request: httpx.Request) -> httpx.Response:
+        return search_response('cafe') if search_body(request)['textQuery'].startswith('Sunrise,') else search_response()
+
+    candidate = Candidate(name='Sunrise', display_name='선라이즈', category='CAFE')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        provider = VerifiedMapsProvider(client=client, api_key='offline')
         with pytest.raises(MapsProviderError) as failure:
             await provider.search(candidate, destination)
-    assert failure.value.kind == 'not_found'
+    assert failure.value.reason == 'display_name_not_found'
+
+
+@pytest.mark.asyncio
+async def test_meal_does_not_misinterpret_timeout_as_empty_result(destination):
+    def respond(request: httpx.Request) -> httpx.Response:
+        if search_body(request)['textQuery'].startswith('Diner,'):
+            return search_response('local')
+        raise httpx.ReadTimeout('timeout')
+
+    candidate = Candidate(name='Diner', display_name='다이너', category='FOOD', meal='lunch')
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        provider = VerifiedMapsProvider(client=client, api_key='offline')
+        with pytest.raises(MapsProviderError) as failure:
+            await provider.search(candidate, destination)
+    assert failure.value.transient and failure.value.reason == 'maps_timeout'
+    assert provider.metrics.snapshot()['skus']['text_search_ids']['requests'] == 3
 
 
 @pytest.mark.asyncio

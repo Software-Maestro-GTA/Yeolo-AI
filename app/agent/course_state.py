@@ -2,12 +2,16 @@
 
 These schemas do not change the public course API."""
 
+import re
+from collections import Counter
 from typing import Annotated, Literal, Self, TypedDict
 
 from pydantic import (
     BaseModel,
     Field,
+    ModelWrapValidatorHandler,
     OnErrorOmit,
+    PrivateAttr,
     ValidationError,
     field_validator,
     model_validator,
@@ -28,6 +32,7 @@ from app.schemas.course_candidates import NamedPlaceCandidate
 from app.services.course_anchor_selection import ResolvedCourseAnchors
 from app.services.course_candidate_batches import ScopedCandidateQueryKey
 from app.services.course_display_diagnostics import DisplayStageResult
+from app.services.course_meal_diagnostics import MealCheck
 from app.services.place_categories import CandidateCategory
 
 
@@ -40,6 +45,30 @@ class CourseGenerationError(ValueError):
         self.missing_slots = missing_slots
 
 
+# Reject common drink/dessert endings, not ingredients in a main dish. ID-only
+# Maps queries cannot verify actual menus, so the proposal still supplies the evidence.
+_NON_MEAL_MENU = re.compile(
+    r"(?:커피|아메리카노|라떼|카푸치노|에스프레소|음료|주스|스무디|밀크티|아이스티|에이드|레모네이드|홍차|녹차|"
+    r"디저트|(?<!팬)케이크|타르트|파르페|쿠키|아이스크림|빙수|마카롱|티라미수)(?:세트|한잔)?$|"
+    r"^(?:음식|식사|메뉴|메인|요리|점심|저녁|주식|브런치)+(?:류|제공|가능|가능함)?$|"
+    r"^(?:차|없음|미확인|unknown|none|n/a)$|"
+    r"\b(?:coffee|americano|cappuccino|latte|tea|espresso|juice|lemonade|dessert|cake|tart|parfait|cookies?|ice cream)$",
+    re.IGNORECASE,
+)
+
+
+def _meal_eligible(category: object, meal: str, menu: object) -> bool:
+    """Keep only compatible categories and require a proposed main dish for meal cafés."""
+    if not isinstance(category, str) or not meal_category_supported(category, meal):
+        return False
+    if category != "CAFE" or meal not in ("lunch", "dinner"):
+        return True
+    if not isinstance(menu, str) or not 1 < len(menu.strip()) <= 80:
+        return False
+    label = re.sub(r"(?<=[가-힣])\s+(?=[가-힣])", "", menu.strip())
+    return any(char.isalpha() for char in label) and not _NON_MEAL_MENU.search(label)
+
+
 class Candidate(NamedPlaceCandidate):
     """Internal proposal; contains no invented map facts or arrival times."""
 
@@ -47,11 +76,12 @@ class Candidate(NamedPlaceCandidate):
     stay_minutes: int = Field(default=60, ge=15, le=240)
     cost: int = Field(default=0, ge=0)
     meal: Literal["none", "breakfast", "lunch", "dinner"] = "none"
+    meal_menu: str | None = Field(default=None, description="Main dish proposed for a café lunch or dinner")
 
     @model_validator(mode="after")
     def _check_meal_role(self) -> Self:
         """Reject impossible meal assignments before scheduling any lookups."""
-        if not meal_category_supported(self.category, self.meal):
+        if not _meal_eligible(self.category, self.meal, self.meal_menu):
             raise ValueError("Category does not support the requested meal")
         return self
 
@@ -110,9 +140,28 @@ class DraftDay(BaseModel):
     """Carry a day's visits, optional anchors, and travel estimates."""
 
     # Even an empty cleaned list can carry valid anchors and costs into the refill.
-    candidates: list[OnErrorOmit[Candidate]] = Field(max_length=10)
+    candidates: list[OnErrorOmit[Candidate]] = Field(max_length=12)
     anchor_candidates: AnchorCandidates = Field(default_factory=AnchorCandidates)
     travel_estimate: DayTravelEstimate = Field(default_factory=DayTravelEstimate)
+    _invalid_meal_counts: dict[str, int] = PrivateAttr(default_factory=dict)
+
+    @property
+    def invalid_meal_counts(self) -> dict[str, int]:
+        """Count invalid meal assignments omitted during parsing without retaining their names."""
+        return self._invalid_meal_counts
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _track_invalid_meals(cls, data: object, handler: ModelWrapValidatorHandler[Self]) -> Self:
+        day = handler(data)
+        if isinstance(data, dict) and isinstance(data.get("candidates"), list):
+            day._invalid_meal_counts = dict(Counter(
+                meal for item in data["candidates"]
+                if isinstance(item, dict)
+                and (meal := item.get("meal")) in ("lunch", "dinner")
+                and not _meal_eligible(item.get("category"), meal, item.get("meal_menu"))
+            ))
+        return day
 
     @field_validator("travel_estimate", mode="before")
     @classmethod
@@ -142,7 +191,9 @@ class CourseState(TypedDict, total=False):
     drafts: dict[int, list[Candidate]]
     selected_by_day: dict[int, list[Visit]]
     completed_days: set[int]
-    meal_refill_days: set[int]
+    meal_refills: dict[int, int]
+    rejected_meals: dict[int, list[Candidate]]
+    meal_checks: dict[tuple[int, str], MealCheck]
     place_cache: dict[ScopedCandidateQueryKey, VerifiedPlace | None]
     recent_profiles: list[dict]
     anchor_candidates: dict[int, AnchorCandidates]

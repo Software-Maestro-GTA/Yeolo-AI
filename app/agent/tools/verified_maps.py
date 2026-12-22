@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.schemas.course import PlaceSchema
 from app.schemas.course_anchors import AirportCandidate
 from app.services.course_diversity import normalize_place_name
+from app.services.course_meal_diagnostics import current_meal
 from app.services.display_language import place_display_name
 from app.services.maps_cost import MapsCostMetrics, classify_maps_sku
 from app.services.place_categories import CANDIDATE_CATEGORIES
@@ -25,6 +26,8 @@ MAX_SEARCH_IDS = 5
 _PLACE_ID = re.compile(r'[A-Za-z0-9_-]+')
 _CAFE_NAME = re.compile(r'\b(?:caf[eé]|coffee)\b|카페|커피|カフェ|コーヒー|珈琲|喫茶|咖啡', re.IGNORECASE)
 logger = logging.getLogger(__name__)
+type MatchKind = Literal['exact', 'overlap', 'local_only', 'display_only']
+_MATCH_ORDER = ('exact', 'overlap', 'local_only', 'display_only')
 
 
 class MapsProviderError(ValueError):
@@ -33,15 +36,19 @@ class MapsProviderError(ValueError):
     Args:
         kind: Outage, authorization, invalid request, or unusable place data.
         status_code: Upstream HTTP status, when known.
+        reason: Optional diagnostic code without raw query or provider data.
     """
 
     def __init__(
         self,
         kind: Literal['transient', 'unauthorized', 'invalid', 'not_found', 'place_data'],
         status_code: int | None = None,
+        *,
+        reason: str | None = None,
     ) -> None:
         self.kind = kind
         self.status_code = status_code
+        self.reason = reason or kind
         super().__init__(f'Maps provider {kind} failure')
 
     @property
@@ -71,6 +78,12 @@ class VerifiedPlace:
     """Matched Maps ID and planning metadata for a named proposal."""
 
     place: PlaceSchema
+    match_kind: MatchKind = 'exact'
+
+    @property
+    def match_rank(self) -> int:
+        """Rank name agreement ahead of one-sided fallback matches."""
+        return _MATCH_ORDER.index(self.match_kind)
 
     def for_candidate(self, candidate: _NamedPlace) -> Self:
         """Apply the selected proposal's label without changing the cached ID match."""
@@ -112,14 +125,43 @@ def meal_category_supported(category: str, meal: str) -> bool:
     """
     if meal == 'none':
         return category in CANDIDATE_CATEGORIES
-    if meal == 'breakfast':
-        return category in {'FOOD', 'CAFE'}
-    return category == 'FOOD' and meal in {'lunch', 'dinner'}
+    return category in {'FOOD', 'CAFE'} and meal in {'breakfast', 'lunch', 'dinner'}
 
 
 def tourism_category_supported(category: str) -> bool:
     """Return whether a visit counts toward the required sightseeing stops."""
     return category in {'SPOT', 'CULTURE', 'NATURE', 'ACTIVITY'}
+
+
+def _match_labels(
+    local: tuple[str, ...], display: tuple[str, ...], *, allow_fallback: bool,
+) -> tuple[str, MatchKind]:
+    """Select a place ID using ranked local and display-name search results.
+
+    Only mandatory meals can use one nonempty response or a unique leading
+    result that is also among the other query's top three. A provider error
+    never counts as an empty response.
+
+    Raises:
+        MapsProviderError: The searches failed to identify one eligible place.
+    """
+    if not local and not display:
+        raise MapsProviderError('not_found', reason='both_names_not_found')
+    if not local or not display:
+        if allow_fallback:
+            return (local[0], 'local_only') if local else (display[0], 'display_only')
+        reason = 'display_name_not_found' if local else 'local_name_not_found'
+        raise MapsProviderError('not_found', reason=reason)
+    if local[0] == display[0]:
+        return local[0], 'exact'
+    if allow_fallback:
+        local_lead = local[0] in display[:3]
+        display_lead = display[0] in local[:3]
+        if local_lead != display_lead:
+            return (local[0] if local_lead else display[0]), 'overlap'
+        if not set(local).isdisjoint(display):
+            raise MapsProviderError('not_found', reason='ambiguous_match')
+    raise MapsProviderError('not_found', reason='place_id_mismatch')
 
 
 class VerifiedMapsProvider:
@@ -178,6 +220,8 @@ class VerifiedMapsProvider:
                 try:
                     async with self.semaphore:
                         self.metrics.record_request(sku)
+                        if (check := current_meal.get()) is not None:
+                            check.maps_requests += 1
                         sent = True
                         response = await self.client.post(PLACE_SEARCH_URL, headers=headers, json=body)
                     self.metrics.record_response(sku, response.status_code)
@@ -186,7 +230,9 @@ class VerifiedMapsProvider:
                     if sent:
                         self.metrics.record_error(sku)
                     raise
-                except (httpx.TimeoutException, httpx.NetworkError):
+                except httpx.TimeoutException:
+                    failure = MapsProviderError('transient', reason='maps_timeout')
+                except httpx.NetworkError:
                     failure = MapsProviderError('transient')
                 except httpx.HTTPError:
                     failure = MapsProviderError('invalid')
@@ -241,7 +287,7 @@ class VerifiedMapsProvider:
         return Destination(country_name=_clean_query(country), city_name=_clean_query(city))
 
     async def search(self, candidate: _VisitProposal, destination: Destination) -> VerifiedPlace:
-        """Resolve a visit, requiring the same leading ID for distinct food and café labels.
+        """Resolve a visit and keep the confidence of its meal match for selection.
 
         Args:
             candidate: Search name, display label and visit classification.
@@ -257,14 +303,18 @@ class VerifiedMapsProvider:
         if not meal_category_supported(candidate.category, candidate.meal):
             raise ValueError('Unsupported course visit category')
         included_type = None
-        if candidate.category == 'FOOD' and candidate.meal in {'lunch', 'dinner'}:
-            included_type = 'restaurant'
+        required_meal = candidate.meal in {'lunch', 'dinner'}
+        if required_meal:
+            included_type = 'restaurant' if candidate.category == 'FOOD' else 'cafe'
         elif candidate.category == 'CAFE':
             # The app category also includes bakeries and dessert shops.
             label = place_display_name(candidate.name, candidate.display_name)
             if _CAFE_NAME.search(_clean_query(f'{candidate.name} {label}')):
                 included_type = 'cafe'
-        return await self._search_place(candidate, destination, candidate.category, included_type=included_type)
+        return await self._search_place(
+            candidate, destination, candidate.category,
+            included_type=included_type, allow_fallback=required_meal,
+        )
 
     async def search_lodging(self, candidate: _NamedPlace, destination: Destination) -> VerifiedPlace:
         """Resolve a named lodging ID in the destination search context."""
@@ -274,7 +324,7 @@ class VerifiedMapsProvider:
 
     async def _search_place(
         self, candidate: _NamedPlace, destination: Destination, category: str,
-        *, included_type: str | None = None,
+        *, included_type: str | None = None, allow_fallback: bool = False,
     ) -> VerifiedPlace:
         name = _clean_query(candidate.name)
         name_key = normalize_place_name(name)
@@ -295,10 +345,9 @@ class VerifiedMapsProvider:
             ids, display_ids = await self._lookup([
                 (query(name), self.language), (query(label), self.language),
             ], included_type=included_type)
-            if ids[:1] != display_ids[:1]:
-                raise MapsProviderError('not_found')
-        else:
-            ids = await self._search_ids(query(name), language=self.language, included_type=included_type)
+            identifier, match_kind = _match_labels(ids, display_ids, allow_fallback=allow_fallback)
+            return self._matched_place(identifier, name, category, candidate.display_name, match_kind)
+        ids = await self._search_ids(query(name), language=self.language, included_type=included_type)
         if not ids:
             raise MapsProviderError('not_found')
         return self._matched_place(ids[0], name, category, candidate.display_name)
@@ -335,10 +384,11 @@ class VerifiedMapsProvider:
     @staticmethod
     def _matched_place(
         identifier: str, name: str, category: str, display_name: str,
+        match_kind: MatchKind = 'exact',
     ) -> VerifiedPlace:
         return VerifiedPlace(InternalPlaceSchema(
             placeId=identifier, placeName=place_display_name(name, display_name), category=category,
-        ))
+        ), match_kind=match_kind)
 
     async def search_airport_candidate(
         self, candidate: AirportCandidate, destination: Destination,

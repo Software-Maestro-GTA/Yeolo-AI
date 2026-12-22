@@ -307,9 +307,11 @@ async def test_cloudwatch_course_outcome_includes_graph_diagnostics(
     lookup = next(entry for entry in events if entry["event"] == "course_lookup_failures")
     assert lookup["stage"] == "verify_places" and lookup["draft_round"] == 1
     assert response.status_code == summary["status_code"] == 200
+    assert summary["total_days"] == 1
     if failure == "recovered":
         assert summary["outcome"] == "success" and summary["draft_round"] == 2
         assert "failure_code" not in summary and "missing_slots" not in summary
+        assert "meal_rejections" not in summary
         assert "event: complete" in response.text
         return
 
@@ -317,9 +319,11 @@ async def test_cloudwatch_course_outcome_includes_graph_diagnostics(
     assert summary["error_status"] == 500 and "event: complete" not in response.text
     if failure == "maps_auth":
         assert summary["failure_code"] == "maps_unauthorized"
+        assert lookup["lookup_failures"] == {"maps_api_error": 1}
         assert summary["stage"] == "verify_places" and summary["provider_status"] == 403
     else:
         assert lookup["lookup_failures"] == {"not_found": 1}
         assert summary["failure_code"] == "meal_refill_exhausted"
-        assert summary["stage"] == "after_places" and summary["draft_round"] == 2
+        assert summary["stage"] == "after_places" and summary["draft_round"] == 3
+        assert summary["meal_rejections"] == {"not_found": 1, "repeated_candidate": 2}
         assert summary["missing_slots"] == [{"day": 1, "dinner": 1}]
