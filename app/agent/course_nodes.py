@@ -65,11 +65,14 @@ from app.services.course_display_diagnostics import DisplayDiagnostics
 from app.services.course_diversity import normalize_place_name
 from app.services.course_history import CourseHistory, history_key
 from app.services.course_localization import progress_message
+from app.services.course_meal_diagnostics import MealCheck, current_meal
 from app.services.course_place_copy import write_place_copy
 from app.services.course_planning import (
     _canonical_id,
     _choose_disjoint_plans,
     _diversity_rank,
+    _limit_day_plans,
+    _meal_rank,
     _pace_limit,
     _required_role,
     _selection_metadata,
@@ -78,6 +81,8 @@ from app.services.course_tags import verified_course_tags
 
 logger = logging.getLogger(__name__)
 MAX_DRAFT_ROUNDS = 3
+MAX_MEAL_REFILLS = 2
+MEALS = ("lunch", "dinner")
 MAX_DAY_OPTIONS = 12
 FINALIZATION_RESERVE_SECONDS = 2.0
 REQUIRED_ROLES = {"none": 3, "lunch": 1, "dinner": 1}
@@ -168,10 +173,14 @@ def _visit_id(visit: Visit) -> str:
     return _canonical_id(visit[1].place.placeId)
 
 
-def _day_destination(state: CourseState, index: int) -> Destination:
+def _day_destination(state: CourseState, index: int, candidate: Candidate | None = None) -> Destination:
     """Scope ordinary venues to the planned neighborhood without narrowing anchors."""
     scopes = state.get("day_search_destinations")
     destination = scopes[index] if scopes else state["destination"]
+    # New alternatives on the second meal refill may be just outside the
+    # original neighborhood. Preserve the base city, region and country.
+    if candidate and candidate.meal in MEALS and state.get("meal_refills", {}).get(index) == MAX_MEAL_REFILLS:
+        return replace(destination, neighborhood="")
     plan = state.get("area_plan")
     if plan and plan[index].neighborhood:
         return replace(destination, neighborhood=plan[index].neighborhood)
@@ -208,8 +217,14 @@ def _ordered_visits(source: list[Visit], chosen: list[Visit]) -> list[Visit]:
     dinner = next(
         (index for index, visit in enumerate(result) if _role(visit) == "dinner"), None
     )
-    if lunch is not None and dinner is not None and lunch > dinner:
-        result.insert(dinner, result.pop(lunch))
+    if lunch is not None and dinner is not None and lunch >= dinner - 1:
+        # A refill is appended to the retained visits. Leave an intervening
+        # attraction when moving the new lunch ahead of dinner.
+        meal = result.pop(lunch)
+        if lunch < dinner:
+            dinner -= 1
+        before = [i for i in range(dinner) if _role(result[i]) == "none"]
+        result.insert(before[-1] if len(before) >= 2 else dinner, meal)
     return result
 
 
@@ -233,13 +248,15 @@ def _complete_options(
         selected = [*retained, *(visit for group in additions for visit in group)]
         if len({_visit_id(visit) for visit in selected}) == len(selected):
             options.append(_ordered_visits(source, selected))
-    return sorted(
+    ranked = sorted(
         options,
         key=lambda selected: (
+            _meal_rank(selected),
             budget_rank(selected, allowance),
             _diversity_rank(selected, recent_profiles),
         ),
-    )[:MAX_DAY_OPTIONS]
+    )
+    return _limit_day_plans(ranked, MAX_DAY_OPTIONS)
 
 
 def _partial_day(
@@ -249,16 +266,18 @@ def _partial_day(
     missing = _missing_roles(retained)
     source = [*retained, *available]
     # A missing sight must not let the first lunch take the only dinner ID.
-    meals = [
-        [v for v in available if _role(v) == role and _visit_id(v) not in used]
+    choices = [
+        [v for v in available if _role(v) == role and _visit_id(v) not in used] + [None]
         for role in ("lunch", "dinner") if role in missing
     ]
-    for pair in product(*meals):
-        if len({_visit_id(v) for v in pair}) == len(pair):
-            retained.extend(pair)
-            used.update(_visit_id(v) for v in pair)
-            missing = _missing_roles(retained)
-            break
+    meals = (tuple(v for v in pair if v is not None) for pair in product(*choices))
+    best = min(
+        (pair for pair in meals if len({_visit_id(v) for v in pair}) == len(pair)),
+        key=lambda pair: (-len(pair), _meal_rank(pair)),
+    )
+    retained.extend(best)
+    used.update(_visit_id(v) for v in best)
+    missing = _missing_roles(retained)
     for candidate in available:
         role = _role(candidate)
         identifier = _visit_id(candidate)
@@ -267,6 +286,18 @@ def _partial_day(
             used.add(identifier)
             missing[role] -= 1
     return _ordered_visits(source, retained)
+
+
+def _lookup_failure(error: Exception) -> str:
+    """Return a fixed diagnostic label, never provider messages or query text."""
+    if isinstance(error, MapsProviderError) and error.reason in {
+        "not_found", "both_names_not_found", "local_name_not_found", "display_name_not_found",
+        "place_id_mismatch", "ambiguous_match", "maps_timeout",
+    }:
+        return error.reason
+    if isinstance(error, TimeoutError):
+        return "maps_timeout"
+    return "maps_api_error"
 
 
 def _meal_names(candidate: Candidate) -> set[str]:
@@ -311,6 +342,8 @@ class CourseGraphNodes:
             "destination": destination,
             "recent_profiles": profiles,
             "drafts": {},
+            "meal_refills": {},
+            "rejected_meals": {},
             "selected_by_day": {},
             "completed_days": set(),
             "place_cache": {},
@@ -353,12 +386,15 @@ class CourseGraphNodes:
             deadline -= FINALIZATION_RESERVE_SECONDS
         kwargs = {}
         # A day that failed before returning any draft still needs its first proposal.
-        meal_refills = {
+        refill_days = {
             index for index in pending
-            if index in state["drafts"] and {"lunch", "dinner"}.intersection(_missing_roles(selected.get(index, [])))
+            if index in state["drafts"] and set(MEALS).intersection(_missing_roles(selected.get(index, [])))
         }
-        if meal_refills:
-            kwargs["meal_refill_days"] = meal_refills
+        meal_refills = dict(state.get("meal_refills", {}))
+        if refill_days:
+            kwargs["meal_refill_days"] = refill_days
+            for index in refill_days:
+                meal_refills[index] = meal_refills.get(index, 0) + 1
         if state["attempt"]:
             used_ids = {_visit_id(visit) for visits in selected.values() for visit in visits}
             kwargs["day_feedback"] = {
@@ -369,8 +405,10 @@ class CourseGraphNodes:
                     _day_destination(state, index),
                     used_ids,
                     final_round=state["attempt"] == MAX_DRAFT_ROUNDS - 1,
+                    refill=meal_refills[index] if index in refill_days else 0,
+                    rejected_meals=state.get("rejected_meals", {}).get(index, []),
                 )
-                for index in pending
+                for index in pending if index in state["drafts"]
             }
         anchors = dict(state.get("anchor_candidates", {}))
         travel_estimates = dict(state.get("travel_estimates", {}))
@@ -417,35 +455,47 @@ class CourseGraphNodes:
                 if len(result.days) == request.tripCondition.totalDays
                 else {}
             )
-        for index in set(pending) & new_days.keys():
-            anchors[index] = new_days[index].anchor_candidates
-            travel_estimates[index] = new_days[index].travel_estimate
-            scope = _day_destination(state, index)
-            # Keep transient lookup failures eligible. Only discard names that
-            # already failed a definitive search in this day's scope.
-            rejected_names = {
-                name
-                for old in drafts.get(index, [])
-                if old.meal in {"lunch", "dinner"}
-                and (key := _scoped_query_key(old, scope)) in state["place_cache"]
-                and state["place_cache"][key] is None
-                for name in _meal_names(old)
-            }
-            proposals = {
-                _scoped_query_key(candidate, scope): candidate
-                for candidate in new_days[index].candidates
-                if candidate.meal not in {"lunch", "dinner"} or not rejected_names.intersection(_meal_names(candidate))
-            }
+        checks = {}
+        for index in pending:
+            day = new_days.get(index)
             retry_slots = _missing_roles(selected.get(index, []))
+            for meal in MEALS:
+                if meal in retry_slots:
+                    check = MealCheck(draft_failed=day is None)
+                    if day and (invalid := day.invalid_meal_counts.get(meal)):
+                        check.rejections["invalid_meal_category"] = invalid
+                    checks[index, meal] = check
+            if day is None and index not in drafts:
+                # A failed initial request has no proposals to supplement yet.
+                continue
+            proposals = {}
+            if day is not None:
+                anchors[index] = day.anchor_candidates
+                travel_estimates[index] = day.travel_estimate
+                rejected_names = {
+                    name for old in state.get("rejected_meals", {}).get(index, [])
+                    for name in _meal_names(old)
+                }
+                for candidate in day.candidates:
+                    key = candidate_query_key(candidate)
+                    if candidate.meal in MEALS:
+                        check = checks.get((index, candidate.meal))
+                        if check is None:
+                            continue
+                        if key in proposals or rejected_names.intersection(_meal_names(candidate)):
+                            check.rejections["repeated_candidate"] += 1
+                            continue
+                    proposals[key] = candidate
             for candidate in drafts.get(index, []):
-                key = _scoped_query_key(candidate, scope)
+                previous_key = _scoped_query_key(candidate, _day_destination(state, index, candidate))
+                key = candidate_query_key(candidate)
                 role = _required_role(candidate)
                 if (
                     role is not None and retry_slots.get(role, 0)
-                    and key not in state["place_cache"]
+                    and previous_key not in state["place_cache"]
                     and key not in proposals
                 ):
-                    # A transient lookup can still fill this slot alongside new alternatives.
+                    # Retain a transient lookup even when the model call failed.
                     proposals[key] = candidate
                     retry_slots[role] -= 1
             drafts[index] = list(proposals.values())
@@ -454,7 +504,8 @@ class CourseGraphNodes:
             "anchor_candidates": anchors,
             "travel_estimates": travel_estimates,
             "attempt": state["attempt"] + 1,
-            "meal_refill_days": meal_refills,
+            "meal_refills": meal_refills,
+            "meal_checks": checks,
         }
 
     @staticmethod
@@ -466,18 +517,26 @@ class CourseGraphNodes:
         used_ids: set[str],
         *,
         final_round: bool,
+        refill: int,
+        rejected_meals: list[Candidate],
     ) -> str:
         """Ask for fresh alternatives and explicitly exclude failed search labels."""
         deficits = _missing_roles(selected)
+        meal_count = 4 if refill == MAX_MEAL_REFILLS else 3
         missing = ", ".join(
-            f"{ROLE_LABELS[role]} {count}곳 부족 → 후보 {count + (1 if role == 'none' else 2)}곳"
+            f"{ROLE_LABELS[role]} {count}곳 부족 → 후보 {count + 1 if role == 'none' else meal_count}곳"
             for role, count in deficits.items()
         )
         notes = [f"보충 요청: {missing}. 이 역할의 새 후보만 반환하세요."]
-        if {"lunch", "dinner"}.intersection(deficits):
-            notes.append("식사 보충은 이번 한 번만 가능합니다. 끼니별로 서로 다른 상호의 실제 음식점을 제안하세요. "
-                         "현지 공식명과 한글 표기로 같은 지점을 찾을 수 있는 식당을 선택하세요.")
-        rejected, duplicates = [], []
+        if refill and set(MEALS).intersection(deficits):
+            notes.append("끼니별로 서로 다른 상호를 고르고, 현지 공식명과 한글 표기로 같은 지점을 쉽게 찾을 수 있는 유명 식당을 우선하세요.")
+            if refill == MAX_MEAL_REFILLS:
+                notes.append("체인점도 정확한 지점명을 아는 곳을 적극 활용하세요.")
+        rejected = [
+            " / ".join(dict.fromkeys(filter(None, (candidate.name, candidate.display_name))))
+            for candidate in rejected_meals if refill
+        ]
+        duplicates = []
         kept = {_scoped_query_key(candidate, destination) for candidate, _ in selected}
         for candidate in draft:
             if _required_role(candidate) not in deficits:
@@ -486,17 +545,19 @@ class CourseGraphNodes:
             if key in kept or key not in cache:
                 continue
             place = cache[key]
+            if candidate.meal in MEALS:
+                continue  # Included in the cumulative rejection list above.
             if place is None:
                 rejected.append(" / ".join(dict.fromkeys(filter(None, (candidate.name, candidate.display_name)))))
             elif _canonical_id(place.place.placeId) in used_ids:
                 duplicates.append(candidate.name)
         if rejected:
-            notes.append(f"지도 검색에 실패한 장소 목록(재제안 금지): {', '.join(rejected)}. "
+            notes.append(f"지도 검색에 실패한 장소 목록(중복 포함, 재제안 금지): {', '.join(rejected)}. "
                          "위 장소를 번역하거나 띄어쓰기·지점명만 바꿔 다시 제안하지 마세요. "
                          "반환 전에 두 이름을 모두 대조해 겹치는 후보를 다른 업체로 교체하세요.")
         if duplicates:
             notes.append(f"이미 선택된 장소와 ID가 같으니 다른 장소를 고르세요: {', '.join(duplicates)}.")
-        if final_round:
+        if final_round and (not refill or refill == MAX_MEAL_REFILLS):
             notes.append("마지막 보충은 같은 거점 도시에서 기존 동선과 가까운 인접 동네까지 허용합니다.")
         return " ".join(notes)
 
@@ -511,58 +572,68 @@ class CourseGraphNodes:
         completed = set(state["completed_days"])
         cache = dict(state["place_cache"])
         used = {_visit_id(visit) for visits in selected.values() for visit in visits}
+        rejected = {index: list(items) for index, items in state.get("rejected_meals", {}).items()}
+        checks = {
+            slot: replace(check, rejections=check.rejections.copy(), matches=Counter())
+            for slot, check in state["meal_checks"].items()
+        }
         previous = {
-            _scoped_query_key(candidate, _day_destination(state, index))
+            _scoped_query_key(candidate, _day_destination(state, index, candidate))
             for index, visits in selected.items()
             for candidate, _ in visits
         }
 
-        candidates: dict[int, list[Candidate]] = {}
-        queries: dict[ScopedCandidateQueryKey, tuple[Candidate, Destination]] = {}
+        candidates: dict[int, dict[ScopedCandidateQueryKey, Candidate]] = {}
+        queries: dict[ScopedCandidateQueryKey, tuple[Candidate, Destination, MealCheck | None]] = {}
         for index, draft in sorted(state["drafts"].items()):
             if index in completed:
                 continue
-            retained = selected.get(index, [])
-            missing = _missing_roles(retained)
-            scope = _day_destination(state, index)
-            eligible = [
-                candidate
-                for candidate in draft
-                if _scoped_query_key(candidate, scope) not in previous
-                and (state["attempt"] == 1 or _required_role(candidate) in missing)
-            ]
-            # A model outage must not prevent retries of a previously drafted
-            # slot whose earlier Text Search ended with a transient failure.
-            candidates[index] = eligible
-            queries.update(
-                {
-                    key: (candidate, scope)
-                    for candidate in eligible
-                    if (key := _scoped_query_key(candidate, scope)) not in cache
-                }
-            )
+            missing = _missing_roles(selected.get(index, []))
+            candidates[index] = {}
+            for candidate in draft:
+                if state["attempt"] > 1 and _required_role(candidate) not in missing:
+                    continue
+                scope = _day_destination(state, index, candidate)
+                key = _scoped_query_key(candidate, scope)
+                check = checks.get((index, candidate.meal))
+                if key in previous:
+                    if check:
+                        check.rejections["duplicate_place_id"] += 1
+                        rejected.setdefault(index, []).append(candidate)
+                    continue
+                candidates[index][key] = candidate
+                if key not in cache:
+                    # A shared HTTP request is attributed to the first requesting slot.
+                    queries.setdefault(key, (candidate, scope, check))
+
+        async def lookup(query: tuple[Candidate, Destination, MealCheck | None]) -> VerifiedPlace:
+            candidate, scope, check = query
+            token = current_meal.set(check)
+            try:
+                return await self.provider.search(candidate, scope)
+            finally:
+                current_meal.reset(token)
+
         deadline = state.get("deadline")
         results = await _parallel(
             list(queries.values()),
-            lambda query: self.provider.search(*query),
+            lookup,
             deadline=deadline - FINALIZATION_RESERVE_SECONDS
             if deadline is not None
             else None,
         )
-        failures = Counter(
-            result.kind if isinstance(result, MapsProviderError) else type(result).__name__
-            for result in results if isinstance(result, Exception)
-        )
-        if failures:
+        errors = {
+            key: _lookup_failure(result)
+            for key, result in zip(queries, results, strict=True) if isinstance(result, Exception)
+        }
+        if errors:
             logger.info("Some place lookups failed", extra={
-                "event": "course_lookup_failures", "lookup_failures": dict(failures),
+                "event": "course_lookup_failures", "lookup_failures": dict(Counter(errors.values())),
             })
         for key, result in zip(queries, results, strict=True):
             if isinstance(result, VerifiedPlace):
                 identifier = _canonical_id(result.place.placeId)
-                cache[key] = (
-                    result if re.fullmatch(r"[A-Za-z0-9_-]+", identifier) else None
-                )
+                cache[key] = result if re.fullmatch(r"[A-Za-z0-9_-]+", identifier) else None
             elif isinstance(result, MapsProviderError):
                 if result.kind in {"unauthorized", "invalid"}:
                     raise result
@@ -578,8 +649,8 @@ class CourseGraphNodes:
         pools = {
             index: [
                 (candidate, venue)
-                for candidate in proposals
-                if (venue := cache.get(_scoped_query_key(candidate, _day_destination(state, index)))) is not None
+                for key, candidate in proposals.items()
+                if (venue := cache.get(key)) is not None
                 and _canonical_id(venue.place.placeId) not in used
             ]
             for index, proposals in candidates.items()
@@ -628,6 +699,27 @@ class CourseGraphNodes:
                     used.add(identifier)
                     total += candidate.cost
             selected[index] = _ordered_visits([*previous_day, *pool], visits)
+        # Count cross-date conflicts only after all required IDs are assigned.
+        for index, proposals in candidates.items():
+            seen = set()
+            chosen = {candidate_query_key(candidate) for candidate, _ in selected.get(index, [])}
+            for key, candidate in proposals.items():
+                check = checks.get((index, candidate.meal))
+                if check is None:
+                    continue
+                venue = cache.get(key)
+                if venue is None:
+                    check.rejections[errors.get(key, "not_found")] += 1
+                    if key in cache:
+                        rejected.setdefault(index, []).append(candidate)
+                    continue
+                identifier = _canonical_id(venue.place.placeId)
+                if candidate_query_key(candidate) not in chosen and (identifier in used or identifier in seen):
+                    check.rejections["duplicate_place_id"] += 1
+                    rejected.setdefault(index, []).append(candidate)
+                else:
+                    check.matches[venue.match_kind] += 1
+                seen.add(identifier)
         completed.update(
             index for index, visits in selected.items() if not _missing_roles(visits)
         )
@@ -635,6 +727,8 @@ class CourseGraphNodes:
             "selected_by_day": selected,
             "completed_days": completed,
             "place_cache": cache,
+            "rejected_meals": rejected,
+            "meal_checks": checks,
         }
 
     async def after_places(
@@ -643,6 +737,30 @@ class CourseGraphNodes:
         """Continue only unfinished dates or accept a viable shorter itinerary."""
         mark_stage("after_places")
         days = state["request"].tripCondition.totalDays
+        remaining = state.get("deadline", float("inf")) - asyncio.get_running_loop().time()
+        can_retry = state["attempt"] < MAX_DRAFT_ROUNDS and remaining >= (
+            MIN_DAILY_DRAFT_BUDGET_SECONDS + FINALIZATION_RESERVE_SECONDS
+        )
+        exhausted = {
+            index for index, count in state["meal_refills"].items()
+            if count >= MAX_MEAL_REFILLS
+            and set(MEALS).intersection(_missing_roles(state["selected_by_day"].get(index, [])))
+        }
+        for (index, meal), check in state["meal_checks"].items():
+            match = next((
+                venue.match_kind for candidate, venue in state["selected_by_day"].get(index, [])
+                if _required_role(candidate, venue) == meal
+            ), None)
+            if match:
+                action = "selected"
+            elif index in exhausted:
+                action = "exhausted"
+            else:
+                action = "refill" if can_retry and not exhausted else "stop"
+            check.log(
+                total_days=days, day=index + 1, meal=meal, draft_round=state["attempt"],
+                selected_match=match, next_action=action,
+            )
         if len(state["completed_days"]) == days:
             return "resolve_anchors"
 
@@ -656,16 +774,9 @@ class CourseGraphNodes:
                     slots.append({"day": day + 1, **missing})
             return CourseGenerationError(message, code=code, missing_slots=slots)
 
-        for index in sorted(state.get("meal_refill_days", set())):
-            missing = _missing_roles(state["selected_by_day"].get(index, []))
-            if {"lunch", "dinner"}.intersection(missing):
-                raise shortage(f"{index + 1}일차의 식사 장소를 보충 후에도 확인하지 못했습니다.", "meal_refill_exhausted")
-        remaining = (
-            state.get("deadline", float("inf")) - asyncio.get_running_loop().time()
-        )
-        if state["attempt"] < MAX_DRAFT_ROUNDS and remaining >= (
-            MIN_DAILY_DRAFT_BUDGET_SECONDS + FINALIZATION_RESERVE_SECONDS
-        ):
+        if exhausted:
+            raise shortage(f"{min(exhausted) + 1}일차의 식사 장소를 보충 후에도 확인하지 못했습니다.", "meal_refill_exhausted")
+        if can_retry:
             return "draft"
         selected = state["selected_by_day"]
         if all(

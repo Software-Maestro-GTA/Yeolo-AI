@@ -165,14 +165,18 @@ async def test_gemini_gateway_request_preserves_schema_parameters_and_identity(o
         assert 'reason' not in candidate_schema['properties']
         proposal = candidate_schema['$defs']['Candidate']
         assert set(proposal['properties']) == {
-            'name', 'display_name', 'category', 'stay_minutes', 'cost', 'meal',
+            'name', 'display_name', 'category', 'stay_minutes', 'cost', 'meal', 'meal_menu',
         }
         assert 'category' in proposal['required']
+        assert 'meal_menu' not in proposal['required']
+        assert 'invalid_meal_counts' not in json.dumps(candidate_schema)
         codes = {'FOOD', 'CAFE', 'SPOT', 'CULTURE', 'NATURE', 'ACTIVITY', 'NIGHTLIFE'}
         assert set(proposal['properties']['category']['enum']) == codes
         assert proposal['properties']['display_name']['type'] == 'string'
         messages = ' '.join(message['content'] for message in body['messages'])
         assert all(code in messages for code in codes)
+        assert '11~12개' in messages and '점심 3곳, 저녁 3곳' in messages
+        assert 'meal_menu' in messages and '다이닝 카페' in messages
         assert not any(field in messages for field in ('planned_area', 'budget_tier', 'experiences', 'english_name'))
         assert 'reason은 25자' not in messages and '코드에서 재구성' not in messages
         assert 'reason이나 memo를 작성하지 마세요' in messages
@@ -310,7 +314,7 @@ async def test_invalid_daily_output_closes_clients(offline_wire):
 @pytest.mark.asyncio
 async def test_daily_candidate_limit_is_checked_after_receiving_the_model_response(offline_wire):
     output = output_for('candidates')
-    output['days'][0]['candidates'] = [{'name': f'장소 {index}', 'category': 'SPOT'} for index in range(11)]
+    output['days'][0]['candidates'] = [{'name': f'장소 {index}', 'category': 'SPOT'} for index in range(13)]
     clients = offline_wire(lambda _: completion(output))
 
     with pytest.raises(ValidationError) as caught:
@@ -336,6 +340,51 @@ async def test_invalid_visits_do_not_discard_valid_siblings_or_turn_into_spots(o
     offline_wire(lambda _: completion(output))
     result = await invoke('candidates')
     assert [candidate.name for candidate in result.days[0].candidates] == ['국립중앙박물관', '서울숲', '저녁']
+    assert result.days[0].invalid_meal_counts == {'lunch': 1}
+
+
+@pytest.mark.asyncio
+async def test_full_day_includes_meal_cafes_without_disclosing_internal_diagnostics(offline_wire):
+    candidates = [{'name': f'명소 {index}', 'category': 'SPOT'} for index in range(5)]
+    for meal, menu in [('lunch', '팔라펠 피타'), ('dinner', '토마토 파스타')]:
+        candidates.extend({'name': f'{meal} {index}', 'category': 'FOOD', 'meal': meal} for index in range(2))
+        candidates.append({'name': f'{meal} 카페', 'category': 'CAFE', 'meal': meal, 'meal_menu': menu})
+    candidates.append({'name': '일반 카페', 'category': 'CAFE'})
+    offline_wire(lambda _: completion({'title': '식사', 'days': [{'candidates': candidates}]}))
+    day, = (await invoke('candidates')).days
+    assert len(day.candidates) == 12
+    assert [item.meal for item in day.candidates if item.category == 'CAFE'] == ['lunch', 'dinner', 'none']
+    assert day.invalid_meal_counts == {}
+
+
+def test_invalid_cafe_menu_counts_exclude_unrelated_failures_and_model_supplied_diagnostics():
+    day = course_drafting.DraftDay.model_validate({
+        'candidates': [
+            {'name': '조식', 'category': 'CAFE', 'meal': 'breakfast'},
+            {'name': '커피', 'category': 'CAFE', 'meal': 'lunch', 'meal_menu': '아이스 아메리카노'},
+            {'name': '디저트', 'category': 'CAFE', 'meal': 'dinner', 'meal_menu': '딸기 케이크'},
+            {'name': '부적합', 'category': 'SPOT', 'meal': 'dinner'},
+            {'name': ' ', 'category': 'FOOD', 'meal': 'dinner'},
+        ],
+        'invalid_meal_counts': {'lunch': 999},
+    })
+    assert [item.name for item in day.candidates] == ['조식']
+    assert day.invalid_meal_counts == {'lunch': 1, 'dinner': 2}
+    assert 'invalid_meal_counts' not in day.model_dump_json()
+
+
+def test_cafe_main_dishes_survive_filtering_drinks_desserts_and_generic_claims():
+    dishes = ['브런치 팬케이크', '커피 소스 스테이크', '팔라펠']
+    unsuitable = [
+        '아이스티', '카푸치노', '식사 가능', '딸기 타르트',
+        '수제 레모네이드', '밀크티', '과일 파르페', '에이드', '저녁 식사 메뉴 제공',
+    ]
+    day = course_drafting.DraftDay.model_validate({'candidates': [
+        {'name': f'카페 {index}', 'category': 'CAFE', 'meal': 'lunch' if index == 0 else 'dinner', 'meal_menu': menu}
+        for index, menu in enumerate(dishes + unsuitable)
+    ]})
+    assert [candidate.meal_menu for candidate in day.candidates] == dishes
+    assert day.invalid_meal_counts == {'dinner': len(unsuitable)}
 
 
 @pytest.mark.asyncio

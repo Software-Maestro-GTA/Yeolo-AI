@@ -238,7 +238,7 @@ async def draft_candidates(
         airports_required: Optional airport eligibility override; by default
             each airport role follows its estimated transport mode.
         day_feedback: Slot-specific supplementation instructions per missing date.
-        meal_refill_days: Dates limited to a single call for missing meals, including transport errors.
+        meal_refill_days: Dates limited to one model call per meal refill round, even on transport errors.
         planning_seed: Request-local seed for candidate variety.
         area_plan: Shared ordered base-city and neighborhood plan for every date.
 

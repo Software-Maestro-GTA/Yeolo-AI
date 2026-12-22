@@ -28,6 +28,23 @@ def _required_role(candidate: Candidate, venue: VerifiedPlace | None = None) -> 
     return None
 
 
+def _meal_rank(visits: Sequence[Visit]) -> tuple[int, bool, tuple[int, ...]]:
+    """Prefer verified name agreement, then restaurants for the evening meal.
+
+    Args:
+        visits: A full day or a combination of missing meals.
+    Returns:
+        Count of one-sided matches, dinner café flag and match ranks from
+        weakest to strongest. A café at lunch carries no category penalty.
+    """
+    meals = [(candidate, venue) for candidate, venue in visits if candidate.meal in {"lunch", "dinner"}]
+    return (
+        sum(venue.match_kind in {"local_only", "display_only"} for _, venue in meals),
+        any(candidate.meal == "dinner" and venue.place.category == "CAFE" for candidate, venue in meals),
+        tuple(sorted((venue.match_rank for _, venue in meals), reverse=True)),
+    )
+
+
 def _core_visit(item: Visit) -> bool:
     """Count only sightseeing stops towards the required daily visits."""
     return _required_role(*item) == "none"
@@ -85,6 +102,48 @@ def _canonical_id(value: str) -> str:
     return value.strip().removeprefix("places/")
 
 
+def _limit_day_plans(ranked: list[list[Visit]], limit: int) -> list[list[Visit]]:
+    """Keep alternative meals available if another day needs the top choice.
+
+    Args:
+        ranked: Compatible day plans in preference order.
+        limit: Maximum plans per day in the cross-date search.
+    Returns:
+        Best plans for distinct pairs of meal IDs, plus options that can
+        release shared sights, all in original preference order.
+    """
+    if len(ranked) <= limit:
+        return ranked
+    best_by_pair = {}
+    for index, plan in enumerate(ranked):
+        pair = tuple(
+            _canonical_id(venue.place.placeId) for candidate, venue in plan
+            if candidate.meal in {"lunch", "dinner"}
+        )
+        best_by_pair.setdefault(pair, index)
+        if len(best_by_pair) == limit:
+            break
+    chosen = set(best_by_pair.values())
+    # Nine meal pairs can otherwise tie on the same first three sights.
+    # Keep a way to release each of those IDs to another date if possible.
+    for visit in ranked[0]:
+        if len(chosen) == limit:
+            break
+        if not _core_visit(visit):
+            continue
+        identifier = visit[1].place.placeId
+        if all(identifier in _attraction_ids(ranked[i]) for i in chosen):
+            for i, alternative in enumerate(ranked):
+                if identifier not in _attraction_ids(alternative):
+                    chosen.add(i)
+                    break
+    for index in range(limit):
+        if len(chosen) == limit:
+            break
+        chosen.add(index)
+    return [ranked[index] for index in sorted(chosen)]
+
+
 def _choose_disjoint_plans(
     day_plans: dict[int, list[list[Visit]]],
     reserved_ids: set[str],
@@ -97,41 +156,50 @@ def _choose_disjoint_plans(
         reserved_ids: Verified venues already committed to other days.
         search_budget: Existing bound on explored assignments.
     Returns:
-        First assignment found with the most covered dates within the bound.
+        Most covered dates within the bound, then fewest one-sided matches
+        and dinner cafés. Supplied plan order breaks remaining ties.
     """
     reserved = {_canonical_id(value) for value in reserved_ids}
     options = {
         index: [
-            (plan, {_canonical_id(venue.place.placeId) for _, venue in plan})
+            (plan, {_canonical_id(venue.place.placeId) for _, venue in plan}, _meal_rank(plan))
             for plan in plans
         ]
         for index, plans in day_plans.items()
     }
     order = sorted(options, key=lambda index: (len(options[index]), index))
+    # The first plan for each date provides the best possible score without ID conflicts.
+    first = [plans[0][2] for plans in options.values() if plans]
+    target = (-len(first), sum(rank[0] for rank in first), sum(rank[1] for rank in first))
     best: dict[int, list[Visit]] = {}
+    best_score = (0, 0, 0)
     visited = 0
 
-    def search(offset: int, used: set[str], chosen: dict[int, list[Visit]]) -> bool:
-        nonlocal best, visited
+    def search(
+        offset: int, used: set[str], chosen: dict[int, list[Visit]], fallbacks: int, cafes: int,
+    ) -> bool:
+        nonlocal best, best_score, visited
         if visited >= search_budget:
-            return False
+            return True
         visited += 1
-        if len(chosen) > len(best):
+        score = (-len(chosen), fallbacks, cafes)
+        if score < best_score:
             best = dict(chosen)
-        if offset == len(order):
-            return len(chosen) == len(order)
+            best_score = score
+            if score == target:
+                return True
         possible_days = len(chosen) + len(order) - offset
-        if possible_days <= len(best):
+        if (-possible_days, fallbacks, cafes) >= best_score:
             return False
         index = order[offset]
-        for plan, ids in options[index]:
+        for plan, ids, (one_sided, dinner_cafe, _) in options[index]:
             if len(ids) != len(plan) or used & ids:
                 continue
             chosen[index] = plan
-            if search(offset + 1, used | ids, chosen):
+            if search(offset + 1, used | ids, chosen, fallbacks + one_sided, cafes + dinner_cafe):
                 return True
             chosen.pop(index)
-        return search(offset + 1, used, chosen)
+        return search(offset + 1, used, chosen, fallbacks, cafes)
 
-    search(0, reserved, {})
+    search(0, reserved, {}, 0, 0)
     return dict(sorted(best.items()))

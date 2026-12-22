@@ -94,7 +94,7 @@ def validate_output(request: dict, result: dict) -> dict:
             errors.append(f'{prefix}: day/date mismatch')
         if not day.stops:
             errors.append(f'{prefix}: no stops')
-        food_stops = 0
+        possible_meal_stops = 0
         for seq, stop in enumerate(day.stops, 1):
             report['stops'] += 1
             label = f'{prefix} stop {seq}'
@@ -108,14 +108,14 @@ def validate_output(request: dict, result: dict) -> dict:
             seen[place.placeId] = place.category
             if not place.placeName.strip():
                 errors.append(f'{label}: missing place name')
-            food_stops += int(place.category == 'FOOD')
+            possible_meal_stops += int(place.category in {'FOOD', 'CAFE'})
             has_reason, has_memo = bool(stop.reason.strip()), bool(stop.memo.strip())
             if has_reason != has_memo:
                 warnings.append(f'{label}: one visit copy field unavailable; approved text retained')
             elif not has_reason:
                 warnings.append(f'{label}: grounded visit copy unavailable')
-        if food_stops < 2:
-            warnings.append(f'{prefix}: {food_stops} FOOD stops; review meal coverage')
+        if possible_meal_stops < 2:
+            warnings.append(f'{prefix}: {possible_meal_stops} FOOD or CAFE stops. Please review meal coverage.')
     for trace in result.get('local_traces', []):
         if trace.get('error') or not trace.get('ended'):
             errors.append('Local graph trace did not end successfully')
