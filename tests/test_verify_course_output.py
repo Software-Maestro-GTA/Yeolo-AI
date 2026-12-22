@@ -162,17 +162,19 @@ def test_invalid_sse_completion_or_progress_contract_fails(archived_output, inva
     assert report['errors']
 
 
-@pytest.mark.parametrize('food_count', [0, 1, 2])
-def test_food_group_coverage_is_a_quality_warning_without_claiming_verified_meal_service(archived_output, food_count):
+@pytest.mark.parametrize(('categories', 'warn'), [
+    (('FOOD', 'FOOD'), False), (('CAFE', 'FOOD'), False), (('CAFE', 'CAFE'), False),
+    (('FOOD', 'SPOT'), True), (('CAFE', 'SPOT'), True), (('SPOT', 'SPOT'), True),
+])
+def test_meal_group_coverage_is_a_quality_warning_without_claiming_verified_meal_service(archived_output, categories, warn):
     request, result = archived_output
     food_stops = [stop for stop in result['course']['itinerary']['days'][1]['stops'] if stop['place']['category'] == 'FOOD']
-    for index, stop in enumerate(food_stops):
-        if index >= food_count:
-            stop['place']['category'] = 'CAFE'
+    for stop, category in zip(food_stops, categories, strict=True):
+        stop['place']['category'] = category
     report = validate(request, result)
     assert report['passed'] and report['errors'] == []
-    warnings = [warning for warning in report['warnings'] if warning.startswith('Day 2:')]
-    assert bool(warnings) is (food_count < 2)
+    warnings = [warning for warning in report['warnings'] if warning.startswith('Day 2:') and 'review meal coverage' in warning]
+    assert bool(warnings) is warn
     assert any('actual lunch/dinner service' in warning for warning in report['warnings'])
 
 
