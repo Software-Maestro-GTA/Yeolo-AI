@@ -4,7 +4,7 @@ from fastapi import APIRouter, Header, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.core.config import settings
-from app.core.request_logging import record_request_failure
+from app.core.request_logging import record_request_failure, request_outcome
 from app.schemas.course import CourseRequestSchema
 from app.services.course_service import generate_course_service
 
@@ -28,6 +28,8 @@ async def generate_course_api(
             content={"status": 401, "message": "내부 인증 실패", "data": None},
         )
 
+    if (outcome := request_outcome.get()) is not None:
+        outcome.total_days = request.tripCondition.totalDays
     logger.info("Course generation started", extra={
         "event": "request_started", "total_days": request.tripCondition.totalDays,
     })

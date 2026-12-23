@@ -65,10 +65,18 @@ bash .agents/hooks/test.sh -- tests/test_destinations.py
 API-AI-2의 코스 생성 완료 응답에서 Google 장소 ID는 `itinerary.days[].stops[].place.placeId`로 반환합니다.
 Google Maps에는 Text Search의 `places.id`만 요청합니다. 코스에는 방문 순서와 체류 시간, 일정용 장소 분류를 담습니다.
 일반 장소는 `name`에 일차별 동네, 거점 도시, 광역 지역과 국가를 있는 만큼 붙여 검색합니다. 동네는 검색어에 포함되지만 좌표로 검색 범위를 제한하지 않습니다.
-식당과 카페는 `display_name`이 유효하고 검색명과 다르면 두 이름을 병렬 검색해 첫 번째 ID가 일치하는 경우만 채택합니다. 점심·저녁에는 `restaurant`, 카페·커피를 명시한 카페에는 `cafe` 유형을 지정해 검색합니다. ID 일치는 실제 지점과 영업 여부를 보증하지 않습니다.
+식당과 카페는 `display_name`이 유효하고 검색명과 다르면 두 이름을 병렬 검색합니다. 점심·저녁은 `FOOD`일 때 `restaurant`, `CAFE`일 때 `cafe` 유형으로 엄격히 제한합니다.
+양쪽의 첫 ID가 일치하면 채택하고, 두 검색의 1위 중 하나만 상대편 상위 3위에 포함되면 해당 ID를 인정합니다. 한쪽만 결과가 있으면 예비 후보로 두고 현지명 검색을 우선합니다. 통신 오류는 빈 검색 결과로 취급하지 않습니다. 서로 다른 지점이 유력하거나 양쪽에 결과가 있는데 공통 후보가 없으면 제외합니다. 점심·저녁 이외의 두 이름 검색에는 기존의 첫 ID 일치 조건을 유지합니다.
 숙소는 `name`으로 검색하고 공항은 `name`과 IATA 코드의 첫 검색 결과가 일치해야 합니다. 두 검색 모두 일차별 동네를 붙이지 않습니다. 코스의 `place.placeName`에는 `display_name`을 담고, 표시명이 없거나 유효하지 않으면 `name`을 사용합니다.
-일반 장소 후보는 `FOOD`, `CAFE`, `SPOT`, `CULTURE`, `NATURE`, `ACTIVITY`, `NIGHTLIFE`만 허용합니다. 점심과 저녁은 `FOOD`로, 필수 명소 3곳은 `SPOT`, `CULTURE`, `NATURE`, `ACTIVITY`로 구성합니다. 장소별 원화 추정액(`cost`)의 합으로 일별 예산 초과액을 비교합니다.
-잘못된 후보만 제외하고 이미 선택한 장소와 완성된 날짜를 유지합니다. 예비 후보까지 검토한 뒤에도 식당이 부족하면 해당 날짜의 빠진 끼니별로 새 식당 3곳씩을 한 번에 요청합니다. 검색에 실패한 식당은 두 이름을 모두 비교해 표기만 달라진 후보를 제외합니다. 보충 요청은 통신 오류에도 반복하지 않으며 필수 식당을 확보하지 못하면 생성을 중단합니다. 명소 보충은 기존처럼 최대 두 번 허용합니다. 식사 보충 외의 후보 요청은 일시적인 통신 오류나 429·5xx 응답에 한 번 더 시도할 수 있습니다.
+일반 장소 후보는 `FOOD`, `CAFE`, `SPOT`, `CULTURE`, `NATURE`, `ACTIVITY`, `NIGHTLIFE`만 허용합니다. 첫 요청은 하루 11~12곳으로, 명소 5곳 이상과 점심·저녁 각 3곳을 제안받습니다. 필수 명소 3곳은 `SPOT`, `CULTURE`, `NATURE`, `ACTIVITY`로 구성합니다.
+식사 카페는 모델이 구체적인 주식 메뉴(`meal_menu`)를 제시해야 하며 일반적인 음료·디저트 표기는 제외합니다. 양쪽 이름으로 확인된 후보를 단일 검색 예비 후보보다 우선하고, 같은 신뢰도 그룹에서 저녁은 일반 음식점을 먼저 고릅니다. 이후 장소별 원화 추정액(`cost`)을 사용해 예산 초과액을 비교합니다. 메뉴는 내부 판단용이며 응답에 담지 않습니다. ID 전용 검색으로 실제 메뉴와 영업 여부는 확인할 수 없습니다.
+
+이미 확정한 장소와 완성된 날짜를 유지하고, 누락된 역할만 날짜별로 묶어 요청합니다. 전체 후보 생성은 최대 3회차이며 새 회차를 시작하려면 후보 생성 10초와 마무리 2초가 남아 있어야 합니다.
+
+- 식사 1차 보충에는 지정 동네 내에서 끼니별 새 후보 3곳을 요청합니다.
+- 2차에는 같은 거점 도시 내 동선이 가까운 인접 동네까지 허용해 끼니별 4곳을 요청합니다. 이때 식사 검색어에서만 원래 동네를 빼고 거점 도시·광역 지역·국가를 유지합니다. 실제 거리는 검증하지 않습니다.
+- 이전 회차에서 확정적으로 탈락한 장소의 검색명과 표시명을 날짜별로 누적해 재제안을 거릅니다. 일시적 조회 실패에는 다시 검증할 기회를 줍니다. 식사 보충은 회차당 모델을 한 번만 호출합니다. 식사 보충 외의 후보 요청은 일시적인 통신 오류나 429·5xx 응답에 한 번 더 시도할 수 있습니다.
+
 날짜별 후보를 생성하기 전에 Gemini가 한 번의 호출로 거점 도시와 방문 동네를 정합니다. 모든 날짜의 병렬 호출과 재시도가 같은 계획을 사용합니다. 동네 계획을 얻지 못하면 목적지 도시를 거점으로 사용합니다.
 
 SQLite에는 사용자·국가·도시별로 최근 14일 동안 생성한 코스를 최대 5개까지 기록합니다. 같은 장소 ID 조합을 다시 생성해도 보관 기간은 연장되지 않습니다. 전체 DB는 최대 10,000개 코스를 유지합니다.
@@ -130,12 +138,27 @@ AI 컨테이너의 stdout을 CloudWatch Logs로 전달해야 합니다. 이 저�
 | `failure_reason`, `error_type`, `exception` | 실패 설명과 예외 유형, 예외 발생 시 호출 위치와 원인 체인 |
 | `draft_round`, `missing_slots` | 1부터 시작하는 후보 생성 회차, 방문지 확보 실패 시 일차별 부족한 장소 수 |
 
-SSE는 `complete` 이벤트와 전송이 모두 끝나야 성공입니다. 예를 들어 2일차 저녁 식당을 한 번 보충한 뒤에도
+SSE는 `complete` 이벤트와 전송이 모두 끝나야 성공입니다. 예를 들어 2일차 저녁 식당을 두 번 보충한 뒤에도
 확인하지 못하면 `status_code=200`, `error_status=500`, `stage=after_places`,
 `failure_code=meal_refill_exhausted`, `missing_slots=[{"day":2,"dinner":1}]`로 남습니다.
 `maps_unauthorized`는 지도 인증 실패, `insufficient_places`는 필수 장소 부족을 뜻합니다.
 취향 분석은 `analyze_profile`과 `generate_summary`로 구분합니다.
 두 기능의 요청 요약은 인증 헤더나 요청 본문을 기록하지 않고, 예외 스택에는 외부 응답 원문 대신 예외 유형과 호출 위치를 남깁니다.
+
+### 식사 검증과 Lightsail 오류 요약
+
+`meal_verification_summary`는 검증한 끼니별로 일차(`day`), 식사(`meal`), 회차(`draft_round`), 후보·채택 가능·예비·탈락 수, `maps_requests`, `match_counts`, `selected_match`, `next_action`을 기록합니다. 예비 수는 채택 가능 수에 포함됩니다. 공유된 지도 요청은 실제 전송한 슬롯에만 집계합니다.
+한쪽 검색에서만 결과가 없으면 `missing_labels`에 기록하고, 탈락 사유와 구분합니다. `rejection_reasons`에서 양쪽 결과 없음(`both_names_not_found`), ID 불일치(`place_id_mismatch`), 불명확한 결과(`ambiguous_match`), ID 중복(`duplicate_place_id`), 재제안(`repeated_candidate`), 식사 유형·메뉴 부적합(`invalid_meal_category`), 지도 시간 초과 및 API 오류를 구분합니다. 모델 호출 실패(`draft_failed`)와 후보 없음(`no_candidate`)은 탈락 후보 수에 더하지 않습니다.
+실패 시 `request_completed.meal_rejections`는 최종적으로 비어 있는 끼니의 회차별 사유만 합산합니다. 장소명·메뉴·장소 ID는 이 로그에 넣지 않습니다.
+
+Lightsail의 `/yeolo/prod/errors`는 별도 수집기가 만든 1분 요약입니다. AI 컨테이너 배포와 별도로 [수집기 패치](scripts/cloudwatch_errors.patch)를 서버로 전달하고 아래처럼 적용합니다. 기존 파일과 문맥이 일치할 때만 적용하고, 롤백 시 동일 패치에 `-R`을 사용합니다.
+
+```sh
+cd /opt/yeolo/scripts
+patch --dry-run -F 0 -p1 < /path/to/cloudwatch_errors.patch && patch -F 0 -p1 < /path/to/cloudwatch_errors.patch
+```
+
+패치 후 `yeolo_errors`의 `latest`와 `ai.samples`에서 `draft_round`, `total_days`, `missing_slots`(최대 3일), `meal_rejections`를 확인합니다. 수집기는 허용한 정수와 사유 코드만 전달합니다. 개별 회차의 자세한 내용은 AI 컨테이너 원본 로그에서 동일한 `request_id`로 조회합니다.
 
 ### CloudWatch Logs Insights에서 실패 추적
 

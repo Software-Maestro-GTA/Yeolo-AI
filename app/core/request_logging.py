@@ -3,8 +3,9 @@
 import asyncio
 import json
 import logging
+from collections import Counter
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from time import perf_counter
 from uuid import uuid4
@@ -29,6 +30,8 @@ class RequestOutcome:
     operation: str | None = None
     stage: str = 'preflight'
     draft_round: int = 0
+    total_days: int | None = None
+    meal_rejections: dict[tuple[int, str], Counter[str]] = field(default_factory=dict)
     failure_code: str | None = None
     missing_slots: list[dict[str, int]] | None = None
     provider_status: int | None = None
@@ -37,6 +40,15 @@ class RequestOutcome:
     error_status: int = 500
     exception: Exception | None = None
     stream_complete: bool = False
+
+    def missing_meal_reasons(self) -> dict[str, int] | None:
+        """Aggregate only the still-missing slots across all verification rounds."""
+        counts = Counter()
+        for slot in self.missing_slots or ():
+            for meal in ("lunch", "dinner"):
+                if slot.get(meal):
+                    counts.update(self.meal_rejections.get((slot["day"], meal), {}))
+        return dict(counts) or None
 
 
 request_outcome: ContextVar[RequestOutcome | None] = ContextVar('request_outcome', default=None)
@@ -182,6 +194,7 @@ class RequestLoggingMiddleware:
                                'failure_code': outcome.failure_code, 'error_status': outcome.error_status if failed else None,
                                'operation': outcome.operation, 'stage': outcome.stage if outcome.operation else None,
                                'draft_round': outcome.draft_round or None, 'missing_slots': outcome.missing_slots,
+                               'total_days': outcome.total_days, 'meal_rejections': outcome.missing_meal_reasons(),
                                'provider_status': outcome.provider_status},
                         exc_info=(type(error), error, error.__traceback__) if error else None,
                     )

@@ -65,7 +65,7 @@ def test_public_serialization_does_not_mutate_legacy_types_or_anchor_ids(categor
 
 
 @pytest.mark.parametrize(('category', 'core', 'dinner'), [
-    ('FOOD', False, True), ('CAFE', False, False), ('NIGHTLIFE', False, False),
+    ('FOOD', False, True), ('CAFE', False, True), ('NIGHTLIFE', False, False),
     ('SPOT', True, False), ('CULTURE', True, False), ('NATURE', True, False),
     ('ACTIVITY', True, False),
 ])

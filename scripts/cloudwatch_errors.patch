@@ -1,0 +1,38 @@
+--- a/cloudwatch_errors.py
++++ b/cloudwatch_errors.py
+@@ -36,4 +36,35 @@
+         if re.fullmatch('[0-9a-f]{32}', str(obj.get('request_id'))):
+             item['request_id'] = obj['request_id']
++        if failed and item.get('operation') == 'course_generation':
++            def positive(value, limit):
++                return type(value) is int and 0 < value <= limit
++
++            for key, limit in (('draft_round', 3), ('total_days', 100)):
++                if positive(obj.get(key), limit):
++                    item[key] = obj[key]
++
++            slots = obj.get('missing_slots')
++            if isinstance(slots, list):
++                for slot in slots:
++                    if not isinstance(slot, dict) or not positive(slot.get('day'), item.get('total_days', 100)):
++                        continue
++                    counts = {role: slot[role] for role, limit in (('lunch', 1), ('dinner', 1), ('sightseeing', 3))
++                              if positive(slot.get(role), limit)}
++                    if counts:
++                        item.setdefault('missing_slots', []).append({'day': slot['day'], **counts})
++                        if len(item['missing_slots']) == 3:
++                            break
++
++            reasons = obj.get('meal_rejections')
++            if isinstance(reasons, dict):
++                allowed = (
++                    'both_names_not_found', 'local_name_not_found', 'display_name_not_found',
++                    'place_id_mismatch', 'ambiguous_match', 'duplicate_place_id', 'repeated_candidate',
++                    'invalid_meal_category', 'maps_timeout', 'maps_api_error', 'not_found',
++                    'draft_failed', 'no_candidate',
++                )
++                counts = {code: reasons[code] for code in allowed if positive(reasons.get(code), 9999)}
++                if counts:
++                    item['meal_rejections'] = counts
+         return item
+     if service == 'be':
